@@ -48,6 +48,12 @@ def claude_projects_dir(root: Path | None = None) -> Path:
     return Path.home() / ".claude" / "projects"
 
 
+def nas_file(root: Path | None = None) -> Path:
+    """Dove sta scritto come raggiungere il NAS. Fuori dal layout: e' roba
+    di rete e di credenziali, non di pulsanti."""
+    return config_dir(root) / "nas.yaml"
+
+
 def layout_file(root: Path | None = None) -> Path:
     return config_dir(root) / "layout.yaml"
 

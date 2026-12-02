@@ -436,3 +436,17 @@ def test_il_default_ha_il_cruscotto_di_claude_con_tre_barre():
     assert [s["label"] for s in barre] == [
         "{claude.used}", "{claude.session_used}", "{claude.week_used}"]
     assert all(s["span"] == 3 and s["action"] is None for s in barre)
+
+
+def test_rotate_di_pagina_si_valida_e_di_default_non_ce():
+    out = L.validate({"pages": [
+        {"name": "A", "rotate": 20, "slots": []},
+        {"name": "B", "slots": []}]})
+    assert out["pages"][0]["rotate"] == 20.0
+    assert out["pages"][1]["rotate"] is None
+
+
+@pytest.mark.parametrize("valore", [0, 2, -5, "20", True])
+def test_rotate_rifiuta_valori_troppo_brevi_o_non_numerici(valore):
+    with pytest.raises(L.LayoutError):
+        L.validate({"pages": [{"name": "A", "rotate": valore, "slots": []}]})

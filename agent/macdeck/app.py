@@ -38,6 +38,18 @@ LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 WEB_DIR = Path(__file__).parent / "web"
 
 
+# Quanto puo' essere lunga la risposta di /state perche' entri nel buffer
+# del firmware (max_response_buffer_size: 2048 in macdeck.yaml), con margine.
+STATE_BUDGET = 1900
+
+
+def _json(data) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+VERSION_MASK = 0x7FFFFFFF
+
+
 DISPLAY_ENDPOINTS = ("state", "layout", "screen", "press", "tile")
 
 
@@ -50,6 +62,7 @@ def create_app(
     token: str,
     root: Path | None = None,
     trust_loopback_header: bool = False,
+    clock=time.monotonic,
 ) -> FastAPI:
     app = FastAPI(title="MacDeck", docs_url=None, redoc_url=None)
     pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="macdeck")
@@ -161,6 +174,37 @@ def create_app(
     # e' un'altra.
     servito = {"chiave": (), "risolte": None, "version": None}
 
+    # La giostra: le pagine con `rotate:` si danno il cambio da sole. La
+    # decide il server, come il salto alla pagina dell'app: il firmware non
+    # ne sa niente e non va riflashato. Funziona col solo polling: quando il
+    # tempo della pagina in mostra e' scaduto /state dichiara una versione
+    # diversa, il display chiede /layout come per qualunque altro cambio, e
+    # la risposta lo porta sulla pagina successiva (il campo "page" e'
+    # autoritativo).
+    #
+    # Gira solo finche' il display STA su una pagina della giostra. Uno
+    # swipe verso una pagina che non ne fa parte la ferma li', e ci resta;
+    # tornando con lo swipe su una che ne fa parte riparte da quella, col
+    # tempo azzerato. "pagina" e "da" sono cio' che e' stato detto al
+    # display all'ultimo /layout.
+    giostra = {"pagina": None, "da": 0.0}
+
+    def _prossima_in_giostra(risolte: list[dict]) -> int | None:
+        """L'indice della pagina a cui passare ORA, o None se non e' ora."""
+        nomi = [q["name"] for q in risolte]
+        if giostra["pagina"] not in nomi:
+            return None
+        qui = nomi.index(giostra["pagina"])
+        durata = risolte[qui].get("rotate")
+        if not durata or clock() - giostra["da"] < durata:
+            return None
+        n = len(risolte)
+        for passo in range(1, n):
+            i = (qui + passo) % n
+            if risolte[i].get("rotate"):
+                return i
+        return None               # da sola non gira
+
     # Le icone non stanno nel layout: vivono sul disco, dentro i bundle delle
     # app. Se cambia un'icona — o cambia il modo in cui la risolviamo — il
     # layout resta identico e il display non riscarica nulla. Questo contatore
@@ -180,7 +224,12 @@ def create_app(
         """
         payload = json.dumps([risolte, nudge["n"]],
                              sort_keys=True, ensure_ascii=False)
-        return int(hashlib.sha256(payload.encode()).hexdigest()[:8], 16)
+        # 31 bit, non 32: il firmware tiene la versione in un `int`, e un
+        # numero oltre 2^31 non ci entra. ArduinoJson allora restituisce il
+        # valore di ripiego, lo stesso per TUTTE le versioni troppo grandi:
+        # il display le credeva uguali fra loro e non ricaricava. Capitava
+        # a una versione su due, e passava alla prima versione "piccola".
+        return int(hashlib.sha256(payload.encode()).hexdigest()[:8], 16) & VERSION_MASK
 
     def _page_index(requested: int, risolte: list[dict]) -> int:
         """Riporta l'indice richiesto dentro l'intervallo valido.
@@ -225,7 +274,17 @@ def create_app(
             page = 0 if risolte else _page_index(page, risolte)
         else:
             page = _page_index(page, risolte)
+            # Il display chiede la pagina su cui sta. Se e' quella che gli
+            # abbiamo dato noi e il suo tempo e' scaduto, tocca alla
+            # prossima; se e' un'altra, ha strisciato lui e ha ragione lui.
+            if risolte[page]["name"] == giostra["pagina"]:
+                prossima = _prossima_in_giostra(risolte)
+                if prossima is not None:
+                    page = prossima
         p = risolte[page]
+        if p["name"] != giostra["pagina"]:
+            giostra["pagina"] = p["name"]
+            giostra["da"] = clock()
         theme = store.layout["theme"]
         version = _signature(risolte)
         # Da qui in avanti /press, /tile e /screen(?v=) leggono QUESTO mazzo,
@@ -316,12 +375,47 @@ def create_app(
         return JSONResponse({"ok": result.ok, "error": result.error})
 
     @app.get("/state", dependencies=[Depends(require_token)])
-    def get_state() -> dict:
-        return {
+    def get_state() -> Response:
+        risolte = _resolve()
+        version = _signature(risolte)
+        # Tempo scaduto per la pagina in mostra: una versione diversa da
+        # quella che il display ha registrato basta a fargli chiedere
+        # /layout, che lo sposta. Non serve altro canale.
+        if _prossima_in_giostra(risolte) is not None:
+            version ^= 1
+        intero = {
             **probe.snapshot(),
-            "layout_version": _signature(_resolve()),
+            "layout_version": version,
             "layout_error": store.error,
         }
+        corpo = _json(intero)
+        if len(corpo) > STATE_BUDGET:
+            # Il firmware legge /state in un buffer di 2048 byte: una
+            # risposta piu' lunga gli arriva mozza, il JSON non si apre e
+            # il display resta fermo sull'ultima schermata senza dire
+            # niente. Ogni sonda nuova e ogni titolo lungo avvicinano quel
+            # limite. Quando lo stato intero non ci sta, al display va solo
+            # cio' che legge davvero: la versione, il permesso, e le chiavi
+            # `state:` che accendono i bordi.
+            snello: dict = {
+                "accessibility_ok": intero.get("accessibility_ok"),
+                "layout_version": version,
+            }
+            for pagina in store.layout["pages"]:
+                for slot in pagina["slots"]:
+                    chiave = slot.get("state")
+                    if not chiave:
+                        continue
+                    nodo = snello
+                    *rami, foglia = chiave.split(".")
+                    for ramo in rami:
+                        nodo = nodo.setdefault(ramo, {})
+                        if not isinstance(nodo, dict):
+                            break
+                    else:
+                        nodo[foglia] = bool(value_at(intero, chiave))
+            corpo = _json(snello)
+        return Response(content=corpo, media_type="application/json")
 
     # ------------------------------------------------ endpoint del browser
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 import psutil
+import yaml
 
 from . import paths
 from .executor import Executor
@@ -1026,3 +1028,177 @@ def chrome(ex: Executor, ctx: ProbeContext) -> dict | None:
         "host": _host(lines[1]) if lines[1] else None,
         "tabs": _int_or_none(lines[2]) if lines[2] else None,
     }
+
+
+# ------------------------------------------------------------------- NAS
+
+# Temperature, spazio e ultimo backup di un NAS Linux, con UNA connessione
+# ssh ogni due minuti e soli comandi di lettura. Come raggiungerlo sta in
+# ~/.config/macdeck/nas.yaml (vedi README): senza quel file la sonda non
+# apre nessuna connessione.
+#
+# Le temperature si leggono da /sys/class/hwmon, che non chiede privilegi:
+# gli NVMe ci sono sempre, i dischi SATA solo se sul NAS e' caricato il
+# modulo `drivetemp`. smartctl li leggerebbe comunque, ma vuole root, e una
+# sonda che gira da sola non deve avere root su niente.
+SSH = "/usr/bin/ssh"
+NAS_VOLUMES = 3               # quanti volumi hanno una chiave propria
+NAS_HDD_HOT = 50              # gradi oltre i quali un disco a piatti e' caldo
+NAS_SSD_HOT = 70
+NAS_LOW_PCT = 90.0            # volume quasi pieno
+NAS_BACKUP_MAX_H = 36.0       # backup piu' vecchio di cosi': da guardare
+
+_MESI = ("gen", "feb", "mar", "apr", "mag", "giu",
+         "lug", "ago", "set", "ott", "nov", "dic")
+
+NAS_EMPTY: dict = {
+    "online": False,
+    "hdd_temps": None, "hdd_max": None,
+    "ssd_temps": None, "ssd_max": None,
+    "hot": False,
+    **{f"vol{i}_{k}": v for i in range(1, NAS_VOLUMES + 1)
+       for k, v in (("name", None), ("used", None), ("free", None), ("low", False))},
+    "backup_at": None, "backup_status": None, "backup_ok": False,
+    "backup_age": None, "backup_stale": False,
+}
+
+
+def nas_config(root: Path | None) -> dict | None:
+    try:
+        cfg = yaml.safe_load(paths.nas_file(root).read_text())
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(cfg, dict) or not cfg.get("host"):
+        return None
+    return cfg
+
+
+def _where(entry: dict) -> str:
+    """Frammento di shell che stampa il punto di mount di una voce. Un disco
+    USB cambia nome a ogni riattacco (sde, sdf...): l'etichetta no."""
+    if entry.get("label"):
+        return ("$(findmnt -rn -o TARGET -S LABEL="
+                + shlex.quote(str(entry["label"])) + " | head -1)")
+    return shlex.quote(str(entry.get("path") or ""))
+
+
+def nas_script(cfg: dict) -> str:
+    """Il comando remoto. Una riga per dato, col tipo in testa:
+    `T nome milligradi`, `D indice totale usato libero`, `B riga di stato`."""
+    righe = [
+        'for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); '
+        'case "$n" in drivetemp|nvme) t=$(cat "$h/temp1_input" 2>/dev/null); '
+        '[ -n "$t" ] && echo "T $n $t";; esac; done',
+    ]
+    for i, vol in enumerate((cfg.get("volumes") or [])[:NAS_VOLUMES], 1):
+        righe.append(
+            f'p={_where(vol)}; [ -n "$p" ] && df -B1 --output=size,used,avail "$p" '
+            f'2>/dev/null | tail -n 1 | while read a b c; do echo "D {i} $a $b $c"; done')
+    backup = cfg.get("backup") or {}
+    if backup.get("file"):
+        righe.append(
+            f'p={_where(backup)}; [ -n "$p" ] && echo "B $(head -c 400 '
+            f'"$p"/{shlex.quote(str(backup["file"]))} 2>/dev/null | head -n 1)"')
+    righe.append("echo FINE")
+    return "\n".join(righe)
+
+
+def _size(n: float) -> str:
+    """Byte in forma breve, base 1024 come `df -h`: '4.2T', '205G'."""
+    for unita in ("B", "K", "M", "G", "T", "P"):
+        if n < 1024 or unita == "P":
+            break
+        n /= 1024.0
+    return f"{n:.1f}{unita}" if n < 10 and unita != "B" else f"{round(n)}{unita}"
+
+
+def _when(epoch: float, now: float) -> str:
+    """'oggi 04:00', 'ieri 04:00', '28 nov 04:00'."""
+    t, oggi = time.localtime(epoch), time.localtime(now)
+    ora = f"{t.tm_hour:02d}:{t.tm_min:02d}"
+    giorni = (time.mktime((oggi.tm_year, oggi.tm_mon, oggi.tm_mday, 0, 0, 0, 0, 0, -1))
+              - time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))) / 86400.0
+    if round(giorni) == 0:
+        return f"oggi {ora}"
+    if round(giorni) == 1:
+        return f"ieri {ora}"
+    return f"{t.tm_mday} {_MESI[t.tm_mon - 1]} {ora}"
+
+
+def _age(seconds: float) -> str:
+    ore = max(0.0, seconds) / 3600.0
+    return f"{int(ore)}h" if ore < 48 else f"{int(ore // 24)}g"
+
+
+def parse_nas(out: str, cfg: dict, now: float) -> dict | None:
+    """Dalla risposta del NAS alle chiavi di stato. None se la risposta e'
+    mozza: senza la riga FINE non si sa cosa manca."""
+    righe = out.splitlines()
+    if "FINE" not in righe:
+        return None
+    res = dict(NAS_EMPTY)
+    res["online"] = True
+    hdd: list[int] = []
+    ssd: list[int] = []
+    nomi = [str(v.get("name") or v.get("path") or v.get("label") or "")
+            for v in (cfg.get("volumes") or [])[:NAS_VOLUMES]]
+    for i, nome in enumerate(nomi, 1):
+        res[f"vol{i}_name"] = nome or None
+    for riga in righe:
+        tipo, _, resto = riga.partition(" ")
+        campi = resto.split()
+        if tipo == "T" and len(campi) == 2:
+            gradi = _int_or_none(campi[1])
+            if gradi is not None:
+                (hdd if campi[0] == "drivetemp" else ssd).append(round(gradi / 1000))
+        elif tipo == "D" and len(campi) == 4:
+            i, tot, usato, libero = (_int_or_none(c) for c in campi)
+            if i and 1 <= i <= NAS_VOLUMES and tot and usato is not None \
+                    and libero is not None:
+                # usato/(usato+libero), come la colonna Use% di df: il
+                # totale comprende i blocchi riservati, che non sono ne'
+                # dell'uno ne' dell'altro.
+                pct = round(100.0 * usato / max(1, usato + libero), 1)
+                res[f"vol{i}_used"] = pct
+                res[f"vol{i}_free"] = _size(libero)
+                res[f"vol{i}_low"] = pct >= NAS_LOW_PCT
+        elif tipo == "B" and campi:
+            quando = _iso_epoch(campi[0])
+            if quando is not None:
+                stato = campi[1] if len(campi) > 1 else None
+                eta = now - quando
+                limite = _percent((cfg.get("backup") or {}).get("max_age_h")) \
+                    or NAS_BACKUP_MAX_H
+                res["backup_at"] = _when(quando, now)
+                res["backup_status"] = stato
+                res["backup_ok"] = stato == "OK"
+                res["backup_age"] = _age(eta)
+                res["backup_stale"] = eta > limite * 3600.0 or stato != "OK"
+    if hdd:
+        res["hdd_temps"] = " ".join(f"{g}°" for g in hdd)
+        res["hdd_max"] = max(hdd)
+    if ssd:
+        res["ssd_temps"] = " ".join(f"{g}°" for g in ssd)
+        res["ssd_max"] = max(ssd)
+    res["hot"] = bool((hdd and max(hdd) >= NAS_HDD_HOT)
+                      or (ssd and max(ssd) >= NAS_SSD_HOT))
+    return res
+
+
+@source("nas", empty=NAS_EMPTY, every=120.0)
+def nas(ex: Executor, ctx: ProbeContext) -> dict | None:
+    cfg = nas_config(ctx.root)
+    if cfg is None:
+        return dict(NAS_EMPTY)
+    dest = f"{cfg['user']}@{cfg['host']}" if cfg.get("user") else str(cfg["host"])
+    argv = [SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+            "-o", "LogLevel=ERROR"]
+    if cfg.get("key"):
+        argv += ["-i", str(Path(str(cfg["key"])).expanduser()),
+                 "-o", "IdentitiesOnly=yes"]
+    # Il giro delle sonde e' un thread solo: un NAS spento non deve tenere
+    # fermi volume e brano piu' di qualche secondo, e solo ogni due minuti.
+    r = ex.run(argv + [dest, nas_script(cfg)], timeout=8.0)
+    if not r.ok:
+        return None
+    return parse_nas(r.out, cfg, time.time())

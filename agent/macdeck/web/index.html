@@ -119,6 +119,11 @@ textarea{min-height:76px;font-family:ui-monospace,Menlo,monospace;font-size:12.5
         Vuoto = pagina base, sempre visibile.</div>
       <label>Mostra solo se (opzionale)</label>
       <input id="pgWhen" placeholder="claude.alive">
+      <label>Rotazione automatica (secondi, opzionale)</label>
+      <input id="pgRotate" type="number" min="5" step="1" placeholder="vuoto = non gira">
+      <div class="hint">Dopo tanti secondi il deck passa da solo alla prossima pagina che ha
+        una rotazione, e così via in cerchio. Servono almeno due pagine; minimo 5 secondi.
+        Strisciando su una pagina senza rotazione il giro si ferma lì.</div>
       <div class="actions">
         <button id="pgAdd">Aggiungi pagina</button>
         <button id="pgDel">Elimina pagina</button>
@@ -215,6 +220,7 @@ function toRaw(res){
       const pg={name:p.name, grid:p.grid};
       if(p.app && p.app.length) pg.app=p.app;      // oggi si perdeva anche when:
       if(p.when) pg.when=p.when;
+      if(p.rotate) pg.rotate=p.rotate;
       pg.slots = p.slots.map(s=>{
         const o={pos:s.pos, label:s.label};
         if(s.icon) o.icon=s.icon;
@@ -338,6 +344,7 @@ async function render(){
   document.getElementById('pgRows').value=gridOf(pg).rows;
   document.getElementById('pgApp').value=(pg.app||[]).join(', ');
   document.getElementById('pgWhen').value=pg.when||'';
+  document.getElementById('pgRotate').value=pg.rotate||'';
 }
 
 // L'anteprima passa dal renderer del display: quello che vedi qui e'
@@ -780,6 +787,11 @@ document.getElementById('pgApp').onchange=()=>render();
 document.getElementById('pgWhen').oninput=e=>{
   const v=e.target.value.trim();
   if(v) curPage().when=v; else delete curPage().when;
+  setDirty(true);
+};
+document.getElementById('pgRotate').oninput=e=>{
+  const v=Number(e.target.value);
+  if(v>0) curPage().rotate=v; else delete curPage().rotate;
   setDirty(true);
 };
 document.getElementById('pgAppPick').onclick=()=>{

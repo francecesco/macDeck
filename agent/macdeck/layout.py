@@ -41,6 +41,10 @@ GUTTER = 4
 # griglia si ricentra da sola.
 USABLE_H = DISPLAY_H
 MAX_SLOTS = 12
+# Ogni cambio di pagina e' un PNG scaricato e decodificato dal display, un
+# secondo abbondante di lavoro: una giostra piu' svelta di cosi' lo terrebbe
+# occupato a ridisegnare invece che a rispondere al dito.
+ROTATE_MIN_S = 5
 
 DEFAULT_GRID: dict[str, int] = {"cols": 3, "rows": 3}
 
@@ -475,6 +479,14 @@ def validate(raw: dict) -> dict:
         except LayoutError as e:
             raise LayoutError(f"{where_page}: {e}") from e
         page_grid = _check_grid(page.get("grid") or grid, f"{where_page}, griglia")
+        rotate = page.get("rotate")
+        if rotate is not None:
+            if isinstance(rotate, bool) or not isinstance(rotate, (int, float)) \
+                    or rotate < ROTATE_MIN_S:
+                raise LayoutError(
+                    f"{where_page}: 'rotate' deve essere un numero di secondi, "
+                    f"almeno {ROTATE_MIN_S}")
+            rotate = float(rotate)
 
         slots = []
         occupati: dict[int, str] = {}
@@ -562,7 +574,7 @@ def validate(raw: dict) -> dict:
                 }
             )
         pages.append({"name": name, "grid": page_grid, "when": when, "app": app,
-                      "slots": slots})
+                      "rotate": rotate, "slots": slots})
 
     return {"schema": 1, "grid": grid, "theme": theme, "pages": pages}
 

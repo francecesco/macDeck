@@ -48,6 +48,13 @@ def test_la_gui_conosce_ogni_kind_che_validate_accetta():
         assert f'<option value="{kind}">' in HTML
 
 
+def test_la_gui_non_perde_rotate_al_salvataggio():
+    # La regola di toRaw: ogni campo nuovo di validate() va elencato anche
+    # li', o salvare dalla GUI lo cancella in silenzio.
+    assert "pg.rotate=p.rotate" in HTML
+    assert 'id="pgRotate"' in HTML
+
+
 def test_la_pagina_prevede_l_app_nativa():
     assert "window.macdeck" in HTML
 

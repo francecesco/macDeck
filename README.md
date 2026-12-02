@@ -236,6 +236,74 @@ Le chiavi che cambiano ogni pochi secondi (per esempio `{system.cpu}` o
 ridisegna l'intera pagina sul display, e a quella cadenza si vede. Usale solo
 se il ridisegno a ogni poll non ti disturba.
 
+### Pagine che si danno il cambio
+
+Una pagina con `rotate: <secondi>` resta in mostra per quel tempo, poi il deck
+passa da solo alla prossima pagina che ha un `rotate`, in cerchio. Ogni pagina
+ha la sua durata; servono almeno due pagine, e il minimo è 5 secondi perché
+ogni cambio è una schermata da scaricare.
+
+```yaml
+  - name: Claude
+    rotate: 30
+    slots: [...]
+  - name: NAS
+    rotate: 15
+    slots: [...]
+```
+
+Il giro va avanti finché il deck sta su una di quelle pagine. Strisciando su
+una pagina senza `rotate` si ferma lì; tornando su una che lo ha, riparte da
+quella. Lo decide il Mac, come il salto alla pagina dell'app: il cambio arriva
+col polling, quindi con un paio di secondi di tolleranza, e non serve
+riflashare il firmware.
+
+### La pagina del NAS
+
+La sonda `nas` legge temperature, spazio e ultimo backup di un NAS Linux con
+una connessione `ssh` ogni due minuti, soli comandi di lettura. Come
+raggiungerlo sta in `~/.config/macdeck/nas.yaml`; senza quel file la sonda non
+apre nessuna connessione.
+
+```yaml
+host: nas.local
+user: utente                 # un utente che entra con la chiave, senza password
+key: ~/.ssh/id_ed25519_nas
+volumes:                     # fino a tre: diventano nas.vol1_*, vol2_*, vol3_*
+  - {name: Archivio, path: /volume2}
+  - {name: Esterno, label: BackupUSB}    # per etichetta: un disco USB cambia nome (sdX)
+backup:
+  label: BackupUSB           # oppure path:
+  file: BACKUP-STATUS.txt    # prima riga: "<data ISO>  OK  ..."
+  max_age_h: 36              # oltre, nas.backup_stale diventa vero
+```
+
+Chiavi: `{nas.hdd_temps}` e `{nas.ssd_temps}` (es. `38° 39° 37° 41°`),
+`{nas.hdd_max}`, `{nas.ssd_max}`, `nas.hot`; per ogni volume
+`{nas.volN_name}`, `{nas.volN_used}` (percento, adatto a una barra),
+`{nas.volN_free}` (es. `4.2T`), `nas.volN_low`; per il backup
+`{nas.backup_at}` (`oggi 04:00`), `{nas.backup_status}`, `{nas.backup_age}`,
+`nas.backup_ok`, `nas.backup_stale`.
+
+```yaml
+  - name: NAS
+    rotate: 15
+    grid: {cols: 2, rows: 5}
+    slots:
+      - {pos: [0, 0], kind: info, icon: "mdi:harddisk", label: "{nas.hdd_temps}", caption: dischi}
+      - {pos: [1, 0], kind: info, icon: "mdi:chip", label: "{nas.ssd_temps}", caption: SSD}
+      - {pos: [0, 1], kind: meter, span: 2, icon: "mdi:database",
+         label: "{nas.vol1_used}", caption: "{nas.vol1_name} · liberi {nas.vol1_free}"}
+      - {pos: [0, 4], kind: info, span: 2, icon: "mdi:backup-restore",
+         label: "{nas.backup_at}", caption: "ultimo backup · {nas.backup_status} · {nas.backup_age} fa"}
+```
+
+**Le temperature dei dischi SATA richiedono il modulo `drivetemp` sul NAS.**
+La sonda legge `/sys/class/hwmon`, che non chiede privilegi: gli NVMe ci sono
+sempre, i dischi a piatti solo con quel modulo caricato (una volta, da root:
+`modprobe drivetemp`). `smartctl` li leggerebbe comunque ma vuole root, e una
+sonda che gira da sola non deve averlo.
+
 ### Il ponte con Claude Code
 
 Modello, contesto rimanente e cartella li conosce solo Claude Code, che li passa
@@ -322,7 +390,7 @@ immagine) · `emoji:` (a colori) · `text:` (fino a 3 caratteri).
 ## Test
 
 ```bash
-cd agent && .venv/bin/python -m pytest        # 459 test (1 skipped), nessun hardware richiesto
+cd agent && .venv/bin/python -m pytest        # 483 test (1 skipped), nessun hardware richiesto
 ```
 
 Il 90% del sistema è testabile senza il display: `executor.py` è l'unico modulo

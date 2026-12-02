@@ -898,3 +898,171 @@ def test_pagina_fuori_intervallo_durante_un_salto_va_a_zero(ctx):
     probe.refresh()
     body = client.get("/layout?page=99", headers=AUTH).json()
     assert body["page"] == 0
+
+
+# ------------------------------------------------------------- la giostra
+
+GIOSTRA = {
+    "pages": [
+        {"name": "Claude", "rotate": 20, "slots": []},
+        {"name": "Dev", "slots": [
+            {"pos": [0, 0], "label": "Uno", "icon": "text:1",
+             "action": {"type": "app", "target": "Finder"}}]},
+        {"name": "NAS", "rotate": 10, "slots": []},
+    ]
+}
+
+
+class _Orologio:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def giostra(tmp_path, fake_ex):
+    store = L.LayoutStore(tmp_path / "layout.yaml")
+    store.load()
+    store.save(GIOSTRA)
+    orologio = _Orologio()
+    app = create_app(store=store, cache=TileCache(), probe=StateProbe(fake_ex),
+                     executor=fake_ex, token=TOKEN, root=tmp_path,
+                     trust_loopback_header=True, clock=orologio)
+    c = TestClient(app)
+
+    class Deck:
+        """Fa quello che fa il firmware: registra la versione solo da
+        /layout, e chiede /layout quando /state ne dichiara un'altra."""
+        pagina = 0
+        versione = -1
+        ricariche = 0
+
+        def giro(self):
+            v = c.get("/state", headers=AUTH).json()["layout_version"]
+            if v != self.versione:
+                self.layout()
+
+        def layout(self):
+            r = c.get(f"/layout?page={self.pagina}", headers=AUTH).json()
+            self.pagina, self.versione = r["page"], r["version"]
+            self.ricariche += 1
+            return r
+
+        def swipe(self, delta, n=3):
+            self.pagina = (self.pagina + delta) % n
+            self.layout()
+
+    return Deck(), orologio, store
+
+
+def test_la_giostra_non_gira_prima_del_tempo(giostra):
+    deck, orologio, _ = giostra
+    deck.giro()
+    assert deck.pagina == 0
+    orologio.t += 19
+    deck.giro()
+    assert deck.pagina == 0 and deck.ricariche == 1
+
+
+def test_la_giostra_passa_alla_prossima_pagina_che_gira_saltando_le_altre(giostra):
+    deck, orologio, _ = giostra
+    deck.giro()
+    orologio.t += 20
+    deck.giro()
+    assert deck.pagina == 2            # NAS: Dev non ha rotate
+    orologio.t += 9
+    deck.giro()
+    assert deck.pagina == 2            # ogni pagina ha la sua durata
+    orologio.t += 1
+    deck.giro()
+    assert deck.pagina == 0            # e si ricomincia
+
+
+def test_dopo_un_giro_la_versione_torna_ferma(giostra):
+    # Se /state continuasse a dichiarare una versione diversa da quella di
+    # /layout il display riscaricherebbe la schermata a ogni poll.
+    deck, orologio, _ = giostra
+    deck.giro()
+    orologio.t += 20
+    deck.giro()
+    prima = deck.ricariche
+    for _ in range(4):
+        orologio.t += 2
+        deck.giro()
+    assert deck.ricariche == prima
+
+
+def test_uno_swipe_fuori_dalla_giostra_la_ferma(giostra):
+    deck, orologio, _ = giostra
+    deck.giro()
+    deck.swipe(+1)                     # su Dev
+    assert deck.pagina == 1
+    orologio.t += 500
+    deck.giro()
+    assert deck.pagina == 1
+
+
+def test_uno_swipe_dentro_la_giostra_azzera_il_tempo(giostra):
+    deck, orologio, _ = giostra
+    deck.giro()
+    orologio.t += 18
+    deck.swipe(-1)                     # su NAS, a mano
+    assert deck.pagina == 2
+    orologio.t += 9                    # 27 s dall'inizio: Claude sarebbe scaduta
+    deck.giro()
+    assert deck.pagina == 2
+    orologio.t += 1
+    deck.giro()
+    assert deck.pagina == 0
+
+
+def test_una_sola_pagina_con_rotate_non_gira(giostra):
+    deck, orologio, store = giostra
+    store.save({"pages": [{"name": "Claude", "rotate": 20, "slots": []},
+                          {"name": "Dev", "slots": []}]})
+    deck.giro()
+    prima = deck.ricariche
+    orologio.t += 100
+    deck.giro()
+    assert deck.pagina == 0 and deck.ricariche == prima
+
+
+# ------------------------------------------- /state e il buffer del display
+
+def test_state_resta_sempre_dentro_il_buffer_del_firmware(ctx):
+    from macdeck.app import STATE_BUDGET
+    client, _, _, probe = ctx
+    probe.refresh()
+    intero = client.get("/state", headers=AUTH)
+    assert "media" in intero.json() and len(intero.content) <= STATE_BUDGET
+
+    # Un titolo lungo, o una sonda in piu', e lo stato intero non ci sta.
+    with probe._lock:
+        probe._data["media"] = {**probe._data["media"], "title": "x" * 3000}
+        probe._data["volume"] = {**probe._data["volume"], "muted": True}
+    r = client.get("/state", headers=AUTH)
+    assert len(r.content) <= STATE_BUDGET
+    corpo = r.json()
+    # resta tutto cio' che il firmware legge: versione, permesso, e la
+    # chiave `state:` dello slot "Due" di LAYOUT_DI_PROVA
+    assert corpo["layout_version"] == client.get("/layout", headers=AUTH).json()["version"]
+    assert "accessibility_ok" in corpo
+    assert corpo["volume"] == {"muted": True}
+    assert "media" not in corpo
+
+
+def test_la_versione_entra_sempre_in_un_int_del_firmware(ctx):
+    # Su molti layout diversi, cosi' da coprire anche le impronte col bit
+    # alto acceso: prima della maschera ne falliva circa meta'.
+    client, store, *_ = ctx
+    viste = set()
+    for i in range(40):
+        store.save({"pages": [{"name": f"P{i}", "rotate": 20, "slots": []},
+                              {"name": "Q", "rotate": 20, "slots": []}]})
+        v_layout = client.get("/layout", headers=AUTH).json()["version"]
+        v_state = client.get("/state", headers=AUTH).json()["layout_version"]
+        assert 0 <= v_layout < 2**31 and 0 <= v_state < 2**31
+        viste.add(v_layout)
+    assert len(viste) == 40

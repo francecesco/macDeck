@@ -836,6 +836,65 @@ curl -s http://127.0.0.1:8765/api/health | python3 -m json.tool
 `/state` dà in `layout_version`: se combacia, il deck ha scaricato la
 schermata corrente e quello che resta da guardare è il pannello, non il Mac.
 
+### La giostra è una versione che mente per un poll
+
+Le pagine con `rotate:` si alternano senza che il firmware lo sappia. Quando
+il tempo della pagina in mostra è scaduto, `/state` dichiara
+`layout_version ^ 1`: al display basta vedere una versione diversa da quella
+registrata per chiedere `/layout?page=<la sua>`, e la risposta porta in
+`page` — che è autoritativo — l'indice della pagina successiva. `/layout`
+restituisce la versione vera, quindi al poll dopo tutto torna fermo: un solo
+download per cambio.
+
+Il server sa su che pagina sta il display perché è l'ultima che gli ha detto
+(`giostra["pagina"]`). Se `/layout` arriva per una pagina diversa, è stato uno
+swipe: vince il dito e il tempo si azzera. Così non serve nessun timer di
+«pausa»: fuori dalle pagine con `rotate` la giostra semplicemente non agisce.
+
+### Il NAS si legge da /sys, non con smartctl
+
+`smartctl -A /dev/sda` da utente normale risponde `Permission denied`: i
+dispositivi a blocchi sono `root:disk`. Dare `sudo` senza password a un
+processo che gira da solo ogni due minuti è il prezzo sbagliato per quattro
+numeri. Il modulo `drivetemp` espone la temperatura di ogni disco SATA in
+`/sys/class/hwmon/hwmon*/temp1_input` (millesimi di grado, `name` =
+`drivetemp`), leggibile da chiunque; gli NVMe ci sono già (`name` = `nvme`,
+`temp1` è il valore composito). Su UGOS il modulo c'è ma non è caricato.
+
+Altre cose del NAS UGREEN che conviene sapere:
+
+- un disco USB è montato in `/mnt/@usb/sdX2`, e `sdX` cambia a ogni
+  riattacco: si cerca per etichetta con `findmnt -S LABEL=…`;
+- la percentuale è `usato / (usato + libero)`, come `df`: il totale
+  comprende i blocchi riservati di ext4 e darebbe un numero diverso da
+  quello che si vede ovunque;
+- la risposta finisce con una riga `FINE`: una connessione caduta a metà non
+  deve passare per un NAS senza volumi.
+
+### La versione deve stare in 31 bit
+
+Il firmware tiene la versione del layout in un `int` e la legge con
+`root["layout_version"] | -1`. L'impronta era di 32 bit: per ogni valore oltre
+2³¹ ArduinoJson non riesce a metterla in un `int` e restituisce il ripiego,
+identico per tutte le versioni troppo grandi. Il display le credeva uguali e
+non ricaricava: restava sulla schermata vecchia finché non capitava una
+versione «piccola». Una su due, a caso, quindi con un layout che cambia di
+rado sembrava un inciampo occasionale; con valori che cambiano ogni minuto è
+diventato evidente. Visto così, con `/api/health`: `/state` dichiarava
+`2252608397`, l'ultimo `/layout` aveva dato `2252608396`, e il deck non
+chiedeva niente. Ora l'impronta è mascherata a 31 bit (`VERSION_MASK`), senza
+toccare il firmware.
+
+### /state deve entrare in 2048 byte
+
+`fetch_state` nel firmware ha `max_response_buffer_size: 2048`. La risposta
+porta tutto lo stato, e cresce a ogni sonda nuova e a ogni titolo lungo: con
+la sonda `nas` era arrivata a 1758 byte a riposo. Oltre il buffer il JSON
+arriverebbe mozzo. Quando lo stato intero supera `STATE_BUDGET` (1900) il
+server risponde con la sola parte che il firmware legge: `layout_version`,
+`accessibility_ok` e le chiavi `state:` degli slot. La GUI usa di `/state`
+soltanto `accessibility_ok`, quindi non perde niente.
+
 ### Il display agisce su quello che gli è stato promesso
 
 `/press` e `/screen?v=` non risolvono il mazzo dal vivo: leggono quello

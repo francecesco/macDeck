@@ -712,3 +712,115 @@ def test_nomi_dei_modelli_dal_loro_id():
     assert sources._model_name("claude-sonnet-4-5-20250929") == "Sonnet 4.5"
     assert sources._model_name("claude-3-5-haiku-20241022") == "Haiku 3.5"
     assert sources._model_name(None) is None
+
+
+# ------------------------------------------------------------------- NAS
+
+NAS_CFG = {
+    "host": "nas.example", "user": "deck", "key": "~/.ssh/id_nas",
+    "volumes": [{"name": "Archivio", "path": "/volume2"},
+                {"name": "Esterno", "label": "Backup USB"}],
+    "backup": {"label": "Backup USB", "file": "BACKUP-STATUS.txt", "max_age_h": 36},
+}
+
+
+def _nas_cfg(root, cfg=NAS_CFG):
+    import yaml
+    paths.nas_file(root).write_text(yaml.safe_dump(cfg))
+
+
+def _nas_out(backup=None, temps=True, fine=True):
+    quando = backup or time.strftime("%Y-%m-%dT04:00:40+01:00",
+                                     time.localtime(time.time() - 3600))
+    righe = []
+    if temps:
+        righe += ["T nvme 46850", "T nvme 58850", "T drivetemp 38000",
+                  "T drivetemp 41000"]
+    righe += ["D 1 5951633489920 1345432899584 4605687967744",
+              "D 2 490897858560 211510931456 254375456768",
+              f"B {quando}  OK  processed 81287 files, 203.997 GiB in 0:29"]
+    if fine:
+        righe.append("FINE")
+    return "\n".join(righe) + "\n"
+
+
+def test_nas_senza_configurazione_non_apre_connessioni(fake_ex, tmp_path):
+    assert sources.nas(fake_ex, _ctx_root(tmp_path)) == sources.NAS_EMPTY
+    assert fake_ex.calls == []
+
+
+def test_nas_legge_temperature_spazio_e_backup(fake_ex, tmp_path):
+    _nas_cfg(tmp_path)
+    fake_ex.replies = {"deck@nas.example": R(True, out=_nas_out())}
+    n = sources.nas(fake_ex, _ctx_root(tmp_path))
+    assert n["online"] is True
+    assert n["hdd_temps"] == "38° 41°" and n["hdd_max"] == 41
+    assert n["ssd_temps"] == "47° 59°" and n["ssd_max"] == 59
+    assert n["hot"] is False
+    assert n["vol1_name"] == "Archivio" and n["vol1_free"] == "4.2T"
+    assert n["vol1_used"] == 22.6 and n["vol1_low"] is False
+    assert n["vol2_name"] == "Esterno" and n["vol2_free"] == "237G"
+    assert n["vol3_name"] is None and n["vol3_used"] is None
+    assert n["backup_ok"] is True and n["backup_status"] == "OK"
+    assert n["backup_stale"] is False
+    assert re.fullmatch(r"(oggi|ieri) \d\d:\d\d", n["backup_at"])
+
+
+def test_nas_una_sola_connessione_con_la_chiave_e_senza_domande(fake_ex, tmp_path):
+    _nas_cfg(tmp_path)
+    fake_ex.replies = {"deck@nas.example": R(True, out=_nas_out())}
+    sources.nas(fake_ex, _ctx_root(tmp_path))
+    assert len(fake_ex.calls) == 1
+    argv = fake_ex.calls[0]
+    assert argv[0] == "/usr/bin/ssh" and "BatchMode=yes" in argv
+    assert str(Path("~/.ssh/id_nas").expanduser()) in argv
+    # l'etichetta ha uno spazio: deve arrivare alla shell remota intera
+    assert "LABEL='Backup USB'" in argv[-1]
+
+
+def test_nas_senza_drivetemp_i_dischi_restano_vuoti_ma_il_resto_ce(fake_ex, tmp_path):
+    _nas_cfg(tmp_path)
+    senza = _nas_out().replace("T drivetemp 38000\n", "").replace("T drivetemp 41000\n", "")
+    fake_ex.replies = {"deck@nas.example": R(True, out=senza)}
+    n = sources.nas(fake_ex, _ctx_root(tmp_path))
+    assert n["hdd_temps"] is None and n["ssd_temps"] == "47° 59°"
+    assert n["vol1_free"] == "4.2T"
+
+
+def test_nas_disco_caldo_e_volume_quasi_pieno(fake_ex, tmp_path):
+    _nas_cfg(tmp_path)
+    out = _nas_out().replace("T drivetemp 41000", "T drivetemp 52000").replace(
+        "D 2 490897858560 211510931456 254375456768", "D 2 1000 950 50")
+    fake_ex.replies = {"deck@nas.example": R(True, out=out)}
+    n = sources.nas(fake_ex, _ctx_root(tmp_path))
+    assert n["hot"] is True and n["vol2_low"] is True and n["vol1_low"] is False
+
+
+def test_nas_backup_vecchio_o_fallito_e_da_guardare(fake_ex, tmp_path):
+    _nas_cfg(tmp_path)
+    vecchio = time.strftime("%Y-%m-%dT04:00:00+01:00",
+                            time.localtime(time.time() - 5 * 86400))
+    fake_ex.replies = {"deck@nas.example": R(True, out=_nas_out(backup=vecchio))}
+    n = sources.nas(fake_ex, _ctx_root(tmp_path))
+    assert n["backup_stale"] is True and n["backup_ok"] is True
+    assert n["backup_age"] in ("4g", "5g")
+    assert re.fullmatch(r"\d{1,2} [a-z]{3} \d\d:\d\d", n["backup_at"])
+
+    fake_ex.replies = {"deck@nas.example": R(True, out=_nas_out().replace("  OK  ", "  FAILED  "))}
+    n = sources.nas(fake_ex, _ctx_root(tmp_path))
+    assert n["backup_ok"] is False and n["backup_stale"] is True
+
+
+def test_nas_irraggiungibile_o_risposta_mozza_e_un_fallimento(fake_ex, tmp_path):
+    # None, non il vuoto: StateProbe tiene l'ultimo valore per tre giri.
+    _nas_cfg(tmp_path)
+    fake_ex.replies = {"deck@nas.example": R(False, error="timeout")}
+    assert sources.nas(fake_ex, _ctx_root(tmp_path)) is None
+    fake_ex.replies = {"deck@nas.example": R(True, out=_nas_out(fine=False))}
+    assert sources.nas(fake_ex, _ctx_root(tmp_path)) is None
+
+
+def test_nas_dimensioni_in_forma_breve():
+    assert sources._size(4605687967744) == "4.2T"
+    assert sources._size(219079987200) == "204G"
+    assert sources._size(512) == "512B"
