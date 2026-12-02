@@ -106,6 +106,22 @@ def test_health_distingue_non_trovato_da_non_ancora_guardato(client_con_announce
     assert corpo["last_round"] is None       # non ha mai fatto un giro
 
 
+def test_health_ricorda_le_ultime_richieste_del_display(ctx):
+    client, *_ = ctx
+    assert client.get("/api/health", headers=LOCAL).json()["display"] == {}
+    client.get("/state", headers=AUTH)
+    v = client.get("/layout", headers=AUTH).json()["version"]
+    client.get(f"/screen/0.png?v={v}", headers=AUTH)
+    client.get("/layout")                                   # senza token: 401
+    d = client.get("/api/health", headers=LOCAL).json()["display"]
+    assert set(d) == {"state", "layout", "screen"}
+    assert d["screen"]["url"] == f"/screen/0.png?v={v}" and d["screen"]["status"] == 200
+    assert d["layout"]["status"] == 401                     # vince l'ultima
+    assert 0.0 <= d["state"]["age"] < 5.0
+    # la GUI che interroga /api/* non e' un display
+    assert "api" not in d
+
+
 def test_layout_richiede_il_token(ctx):
     client, *_ = ctx
     assert client.get("/layout").status_code == 401

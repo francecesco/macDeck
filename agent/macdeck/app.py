@@ -38,6 +38,9 @@ LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 WEB_DIR = Path(__file__).parent / "web"
 
 
+DISPLAY_ENDPOINTS = ("state", "layout", "screen", "press", "tile")
+
+
 def create_app(
     *,
     store: LayoutStore,
@@ -51,6 +54,24 @@ def create_app(
     app = FastAPI(title="MacDeck", docs_url=None, redoc_url=None)
     pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="macdeck")
     screens: dict[tuple[int, int], bytes] = {}   # (pagina, versione) -> PNG
+
+    # L'ultima richiesta di un display per ciascun endpoint. Quando il deck
+    # "non si aggiorna" la domanda e' sempre la stessa: sta chiedendo, e cosa
+    # gli viene risposto? Senza questo non c'e' modo di saperlo dal Mac.
+    richieste: dict[str, dict] = {}
+
+    @app.middleware("http")
+    async def _ricorda_il_display(request: Request, call_next):
+        response = await call_next(request)
+        host = request.client.host if request.client else ""
+        nome = request.url.path.strip("/").split("/")[0]
+        if host not in LOOPBACK and nome in DISPLAY_ENDPOINTS:
+            query = request.url.query
+            richieste[nome] = {
+                "at": time.time(), "status": response.status_code, "from": host,
+                "url": request.url.path + (f"?{query}" if query else ""),
+            }
+        return response
 
     def require_token(x_deck_token: str | None = Header(default=None)) -> None:
         if not x_deck_token or not hmac.compare_digest(x_deck_token, token):
@@ -329,6 +350,12 @@ def create_app(
             # secondi dall'ultimo giro, None se non ne ha ancora fatti
             "last_round": (time.time() - giro) if giro else None,
             "accessibility_ok": probe.snapshot().get("accessibility_ok"),
+            # per endpoint: da chi, con che esito, e quanti secondi fa
+            "display": {
+                nome: {"age": time.time() - r["at"], "status": r["status"],
+                       "from": r["from"], "url": r["url"]}
+                for nome, r in richieste.items()
+            },
         }
 
     @app.get("/api/config", dependencies=[Depends(require_local)])

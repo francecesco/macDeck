@@ -820,6 +820,22 @@ Per i dati di sessione fuori dal terminale resta il transcript
 - una sessione nata nel terminale e ripresa in Orca ha una statusLine vecchia
   e un transcript fresco: oltre 120 s di distacco fa fede il transcript.
 
+### «Il deck non si aggiorna»: prima guardare cosa chiede
+
+L'agent non ha un log degli accessi, e dal Mac non si capiva se un deck fermo
+su una schermata vecchia stesse chiedendo o no. Ora `/api/health` riporta in
+`display` l'ultima richiesta arrivata da fuori per ciascun endpoint
+(`state`, `layout`, `screen`, `press`): da chi, con che esito, quanti secondi
+fa e con quale URL. Si legge così:
+
+```bash
+curl -s http://127.0.0.1:8765/api/health | python3 -m json.tool
+```
+
+`state` deve avere pochi secondi. `screen` deve portare la stessa `v=` che
+`/state` dà in `layout_version`: se combacia, il deck ha scaricato la
+schermata corrente e quello che resta da guardare è il pannello, non il Mac.
+
 ### Il display agisce su quello che gli è stato promesso
 
 `/press` e `/screen?v=` non risolvono il mazzo dal vivo: leggono quello
