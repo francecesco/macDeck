@@ -181,9 +181,92 @@ def render_button_tile(slot: dict, theme: dict, *, root: Path | None = None) -> 
     return im
 
 
+# ------------------------------------------------------------------ meter
+
+METER_TRACK_H = 14      # altezza nominale della barra
+METER_WARN = 75.0       # oltre: ambra
+METER_HOT = 90.0        # oltre: rosso
+
+
+def _meter_fraction(label: str):
+    """Dal testo gia' riempito ('62.0', '62%', '') alla coppia (frazione, testo).
+
+    Una tile vuota — nessuna sessione, sonda che tace — non sparisce: resta la
+    didascalia e la barra a zero, cosi' la pagina fissa non balla.
+    """
+    s = (label or "").strip().rstrip("%").strip()
+    if not s:
+        return None, "—"
+    try:
+        pct = float(s)
+    except ValueError:
+        return None, "—"
+    pct = max(0.0, min(100.0, pct))
+    return pct / 100.0, f"{round(pct)}%"
+
+
+def _meter_color(pct: float, theme: dict):
+    """Accento sotto soglia, ambra, rosso: l'utilizzo alto si legge a colpo d'occhio."""
+    if pct >= METER_HOT:
+        return "#E5484D"
+    if pct >= METER_WARN:
+        return "#E9A23B"
+    return theme.get("accent", "#4A9EFF")
+
+
+def render_meter_tile(slot: dict, theme: dict, *, root: Path | None = None) -> Image.Image:
+    """Barra di avanzamento con percentuale: didascalia a sinistra, valore a
+    destra, barra in basso. Il valore numerico arriva da `label` gia' riempita
+    (es. `{claude.session_used}`); la soglia colora la barra."""
+    box = slot["box"]
+    w, h = int(box["w"]), int(box["h"])
+    bg = slot.get("color") or theme["tile"]
+    im = Image.new("RGB", (w, h), theme["background"])
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([(0, 0), (w - 1, h - 1)], radius=CORNER, fill=bg)
+
+    x = PAD * 2
+    if slot.get("icon"):
+        icon_px = max(14, min(h // 2, 30))
+        icon = icons.resolve(slot["icon"], icon_px, root=root)
+        im.paste(icon, (x, PAD_V + 3), icon)
+        x += icon_px + PAD * 2
+    right = w - PAD * 2
+
+    frac, pct_text = _meter_fraction(slot.get("label"))
+    caption = slot.get("caption") or ""
+    font_name = theme.get("font", "SFNS")
+
+    val_px = max(14, min(26, h // 3))
+    val_font = resolve_font(font_name, val_px)
+    val_w = d.textlength(pct_text, font=val_font)
+    d.text((right, PAD_V + 2), pct_text, font=val_font, fill=theme["text"], anchor="ra")
+
+    if caption:
+        cap_px = max(10, min(14, h // 5))
+        cap_font = resolve_font(font_name, cap_px)
+        cap_max = max(8, int(right - x - val_w - PAD * 2))
+        d.text((x, PAD_V + 4), _ellipsize(d, caption, cap_font, cap_max),
+               font=cap_font, fill=_dim(theme["text"], bg), anchor="la")
+
+    track_h = min(METER_TRACK_H, max(8, h // 4))
+    ty = h - PAD_V - track_h
+    tx0, tx1 = PAD * 2, w - PAD * 2
+    d.rounded_rectangle([(tx0, ty), (tx1, ty + track_h)], radius=track_h // 2,
+                        fill=theme["background"])
+    if frac is not None and frac > 0:
+        fill_w = max(track_h, int((tx1 - tx0) * frac))
+        d.rounded_rectangle([(tx0, ty), (tx0 + fill_w, ty + track_h)],
+                            radius=track_h // 2, fill=_meter_color(frac * 100.0, theme))
+    return im
+
+
 def render_tile(slot: dict, theme: dict, *, root: Path | None = None) -> Image.Image:
-    if slot.get("kind") == "info":
+    kind = slot.get("kind")
+    if kind == "info":
         return render_info_tile(slot, theme, root=root)
+    if kind == "meter":
+        return render_meter_tile(slot, theme, root=root)
     return render_button_tile(slot, theme, root=root)
 
 

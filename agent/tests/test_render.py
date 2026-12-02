@@ -233,3 +233,34 @@ def test_wrap_tronca_con_ellissi_quando_supera_le_righe():
     out_short = render._wrap(draw, short_text, font, max_w=80, max_lines=2)
     assert all(not line.endswith("…") for line in out_short), \
         f"Testo che entra in 2 righe non deve avere ellissi: {out_short}"
+
+
+METER = {
+    "pos": [0, 0], "index": 0, "kind": "meter",
+    "box": {"x": 4, "y": 4, "w": 468, "h": 70},
+    "label": "62", "caption": "contesto usato", "icon": None, "color": None,
+    "state": None, "action": None,
+}
+
+
+def test_meter_ha_la_dimensione_del_box():
+    im = render_tile(METER, L.DEFAULT_THEME)
+    assert im.size == (468, 70)
+    assert im.mode == "RGB"
+
+
+def test_meter_vuoto_non_solleva():
+    assert render_tile({**METER, "label": ""}, L.DEFAULT_THEME).size == (468, 70)
+    assert render_tile({**METER, "label": "boh"}, L.DEFAULT_THEME).size == (468, 70)
+
+
+def test_meter_pieno_diverso_dal_vuoto():
+    vuoto = tile_png({**METER, "label": "0"}, L.DEFAULT_THEME)
+    pieno = tile_png({**METER, "label": "95"}, L.DEFAULT_THEME)
+    assert vuoto != pieno
+
+
+def test_meter_le_soglie_colorano_diverso():
+    basso = tile_png({**METER, "label": "20"}, L.DEFAULT_THEME)
+    alto = tile_png({**METER, "label": "95"}, L.DEFAULT_THEME)
+    assert basso != alto

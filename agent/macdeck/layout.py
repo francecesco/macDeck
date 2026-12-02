@@ -95,6 +95,33 @@ DEFAULT_LAYOUT: dict[str, Any] = {
             ],
         },
 
+        # --- cruscotto di Claude Code: pagina fissa, a uno swipe dalla home.
+        #     Tre dati in alto e tre barre: contesto, finestra di cinque ore,
+        #     settimana. Senza `when:`: a sessione chiusa le barre restano
+        #     vuote invece di far sparire la pagina.
+        {
+            "name": "Utilizzo",
+            "grid": {"cols": 3, "rows": 4},
+            "slots": [
+                {"pos": [0, 0], "kind": "info", "icon": "mdi:robot-outline",
+                 "label": "{claude.model}", "caption": "modello"},
+                {"pos": [1, 0], "kind": "info", "icon": "mdi:timer-outline",
+                 "label": "{claude.duration}", "caption": "durata sessione"},
+                {"pos": [2, 0], "kind": "info",
+                 "icon": "mdi:file-document-edit-outline",
+                 "label": "{claude.lines}", "caption": "righe"},
+                {"pos": [0, 1], "kind": "meter", "span": 3, "icon": "mdi:gauge",
+                 "label": "{claude.used}", "caption": "contesto usato"},
+                {"pos": [0, 2], "kind": "meter", "span": 3, "icon": "mdi:timer-sand",
+                 "label": "{claude.session_used}",
+                 "caption": "sessione 5h · reset {claude.session_resets}"},
+                {"pos": [0, 3], "kind": "meter", "span": 3,
+                 "icon": "mdi:calendar-week",
+                 "label": "{claude.week_used}",
+                 "caption": "settimana · reset {claude.week_resets}"},
+            ],
+        },
+
         # --- pagine per app: compaiono, e il deck ci salta, quando l'app e'
         #     in primo piano. Soprattutto informative: i dati in alto, i
         #     comandi nella riga in basso. Le scorciatoie sono quelle di
@@ -476,8 +503,9 @@ def validate(raw: dict) -> dict:
             where_slot = f"{where_page}, slot {list(pos)}"
 
             kind = slot.get("kind", "button")
-            if kind not in ("button", "info"):
-                raise LayoutError(f"{where_slot}: 'kind' deve essere button o info, non {kind!r}")
+            if kind not in ("button", "info", "meter"):
+                raise LayoutError(
+                    f"{where_slot}: 'kind' deve essere button, info o meter, non {kind!r}")
             caption = slot.get("caption")
             if caption is not None and not isinstance(caption, str):
                 raise LayoutError(f"{where_slot}: 'caption' deve essere una stringa")
@@ -508,7 +536,7 @@ def validate(raw: dict) -> dict:
                     occupati[i] = slot.get("label", "")
 
             action_raw = slot.get("action")
-            if action_raw is None and kind == "info":
+            if action_raw is None and kind in ("info", "meter"):
                 action = None
             else:
                 action = _check_action(action_raw, where_slot)

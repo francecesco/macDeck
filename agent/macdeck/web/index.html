@@ -397,7 +397,8 @@ function renderSlotPanel(){
     <div class="row">
       <div><label>Tipo di tile</label>
         <select id="fKind"><option value="button">Pulsante</option>
-          <option value="info">Informativa</option></select></div>
+          <option value="info">Informativa</option>
+          <option value="meter">Barra</option></select></div>
       <div><label>Colore tile</label>
         <div class="row"><input id="fColor" type="color" style="padding:2px">
         <button class="ghost" id="fColorNo">Tema</button></div></div>
@@ -412,9 +413,7 @@ function renderSlotPanel(){
       <div class="row">
         <div><label>Colonne occupate</label><input id="fSpan" type="number" min="1" max="12"></div>
       </div>
-      <div class="hint">Una tile informativa mostra il valore in grande e la didascalia sotto.
-        I segnaposto <code>{chiave}</code> leggono <code>/state</code>; <code>{chiave|int}</code>
-        toglie i decimali. L'azione è facoltativa.</div>
+      <div class="hint" id="hKind"></div>
     </div>
     <label>Icona</label>
     <div class="row"><input id="fIcon" placeholder="app:/Applications/Slack.app">
@@ -456,8 +455,19 @@ function renderSlotPanel(){
   q('fColorNo').onclick=()=>{delete s.color;setDirty(true);render();};
 
   q('fKind').value=s.kind||'button';
-  q('fInfoOnly').style.display = (s.kind==='info') ? '' : 'none';
-  q('lLabel').textContent = (s.kind==='info') ? 'Valore' : 'Etichetta';
+  // Informativa e barra condividono didascalia, span e azione facoltativa:
+  // cambia solo come il renderer disegna il valore.
+  const senzaTasto = s.kind==='info' || s.kind==='meter';
+  q('fInfoOnly').style.display = senzaTasto ? '' : 'none';
+  q('lLabel').textContent = s.kind==='meter' ? 'Valore (0–100)' : s.kind==='info' ? 'Valore' : 'Etichetta';
+  q('hKind').innerHTML = s.kind==='meter'
+    ? `Una barra si riempie col valore, che deve essere un numero fra 0 e 100
+       (di solito un solo segnaposto, es. <code>{claude.used}</code>): oltre il 75 diventa
+       ambra, oltre il 90 rossa. Se il valore manca resta vuota con un trattino.
+       L'azione è facoltativa.`
+    : `Una tile informativa mostra il valore in grande e la didascalia sotto.
+       I segnaposto <code>{chiave}</code> leggono <code>/state</code>; <code>{chiave|int}</code>
+       toglie i decimali. L'azione è facoltativa.`;
   q('fCaption').value=s.caption||'';
   q('fSpan').value=s.span||1;
   q('fKind').onchange=e=>{
@@ -498,7 +508,7 @@ function renderSlotPanel(){
   avvisaChiavi();
 
   const sel2=q('fType');
-  if((s.kind||'button')==='info'){
+  if(senzaTasto){
     const o=document.createElement('option'); o.value=''; o.textContent='— nessuna —';
     if(!s.action) o.selected=true; sel2.appendChild(o);
   }

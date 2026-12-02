@@ -346,15 +346,14 @@ def test_span_box_allarga_di_span_colonne():
 
 
 def test_i_layout_di_ieri_validano_uguali():
-    """Le pagine senza app: (quelle di ieri) devono validare come prima:
-    tutti pulsanti, span 1, azione presente."""
+    """Una pagina scritta come ieri (la home: niente kind, niente span) deve
+    validare come prima: tutti pulsanti, span 1, azione presente."""
     out = L.validate(L.DEFAULT_LAYOUT)
-    for p in out["pages"]:
-        if p["app"]:
-            continue
-        for s in p["slots"]:
-            assert s["kind"] == "button" and s["span"] == 1
-            assert s["action"] is not None
+    home = next(p for p in out["pages"] if p["name"] == "Dev")
+    assert home["slots"]
+    for s in home["slots"]:
+        assert s["kind"] == "button" and s["span"] == 1
+        assert s["action"] is not None
 
 
 def test_il_default_ha_una_pagina_per_ogni_app_della_home():
@@ -411,3 +410,29 @@ def test_ogni_app_della_home_ha_la_sua_pagina_di_dettaglio():
         assert info, nome          # almeno un dato vivo per pagina
     spotify = per_app["Spotify"]
     assert any(s.get("state") == "media.shuffle" for s in spotify["slots"])
+
+
+def test_validate_accetta_il_kind_meter():
+    out = L.validate({"pages": [{"name": "X", "slots": [
+        {"pos": [0, 0], "kind": "meter", "label": "{claude.used}",
+         "caption": "contesto usato"},
+    ]}]})
+    s = out["pages"][0]["slots"][0]
+    assert s["kind"] == "meter"
+    assert s["action"] is None       # un meter non si preme
+
+
+def test_validate_rifiuta_un_kind_ignoto():
+    with pytest.raises(L.LayoutError):
+        L.validate({"pages": [{"name": "X", "slots": [
+            {"pos": [0, 0], "kind": "gauge"}]}]})
+
+
+def test_il_default_ha_il_cruscotto_di_claude_con_tre_barre():
+    out = L.validate(L.DEFAULT_LAYOUT)
+    pagina = next(p for p in out["pages"] if p["name"] == "Utilizzo")
+    assert not pagina["app"] and not pagina["when"]     # pagina fissa
+    barre = [s for s in pagina["slots"] if s["kind"] == "meter"]
+    assert [s["label"] for s in barre] == [
+        "{claude.used}", "{claude.session_used}", "{claude.week_used}"]
+    assert all(s["span"] == 3 and s["action"] is None for s in barre)

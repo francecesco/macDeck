@@ -195,8 +195,34 @@ piano. Con lo swipe si torna alla griglia; al prossimo cambio di app si risalta.
         action: {type: media, op: play_pause}
 ```
 
+Un terzo tipo di tile, `kind: meter`, disegna una **barra** che si riempie col
+valore: l'etichetta deve risolversi in un numero fra 0 e 100, la didascalia sta
+sopra a sinistra e la percentuale a destra. La barra diventa ambra oltre il 75 e
+rossa oltre il 90; se il valore manca resta vuota con un trattino, così la
+pagina non cambia forma. Il layout di default la usa nella pagina fissa
+«Utilizzo», il cruscotto di Claude Code:
+
+```yaml
+  - name: Utilizzo
+    grid: {cols: 3, rows: 4}
+    slots:
+      - pos: [0, 1]
+        kind: meter
+        span: 3
+        icon: "mdi:gauge"
+        label: "{claude.used}"         # contesto usato, in percento
+        caption: "contesto usato"
+      - pos: [0, 2]
+        kind: meter
+        span: 3
+        label: "{claude.session_used}"
+        caption: "sessione 5h · reset {claude.session_resets}"
+```
+
+![la pagina Utilizzo](docs/preview-claude-dashboard.png)
+
 Le chiavi disponibili per i segnaposto (`{mail.unread}`, `{claude.model}`,
-`{claude.remaining|int}`, `{claude.session_used|int}` (utilizzo della finestra di cinque ore), `{calendar.next}`, `{slack.badge}`, `{window.title}` (titolo della finestra davanti, per le app senza dizionario AppleScript), `{chrome.title}`, `{media.album}`…) le elenca la GUI
+`{claude.remaining|int}`, `{claude.session_used|int}` (utilizzo della finestra di cinque ore), `{claude.week_used}` e `{claude.week_resets}` (la finestra di sette giorni), `{claude.used}` (contesto usato), `{claude.lines}` (righe aggiunte e tolte), `{claude.duration}` (durata della sessione), `{calendar.next}`, `{slack.badge}`, `{window.title}` (titolo della finestra davanti, per le app senza dizionario AppleScript), `{chrome.title}`, `{media.album}`…) le elenca la GUI
 nel menu «Inserisci valore». `app:` e `when:` si combinano: la pagina Claude Code
 ha `app: [com.googlecode.iterm2, com.apple.Terminal]` e `when: claude.alive`.
 
@@ -271,7 +297,7 @@ immagine) · `emoji:` (a colori) · `text:` (fino a 3 caratteri).
 ## Test
 
 ```bash
-cd agent && .venv/bin/python -m pytest        # 427 test (1 skipped), nessun hardware richiesto
+cd agent && .venv/bin/python -m pytest        # 438 test (1 skipped), nessun hardware richiesto
 ```
 
 Il 90% del sistema è testabile senza il display: `executor.py` è l'unico modulo

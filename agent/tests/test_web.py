@@ -41,6 +41,13 @@ def test_la_gui_non_disegna_piu_la_barra_di_navigazione():
     assert "hasNav" not in HTML
 
 
+def test_la_gui_conosce_ogni_kind_che_validate_accetta():
+    # Un kind che il select non elenca resta non modificabile: la tile si
+    # vede ma didascalia, span e "nessuna azione" spariscono dal pannello.
+    for kind in ("button", "info", "meter"):
+        assert f'<option value="{kind}">' in HTML
+
+
 def test_la_pagina_prevede_l_app_nativa():
     assert "window.macdeck" in HTML
 

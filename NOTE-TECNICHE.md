@@ -753,6 +753,26 @@ la condizione. Ora elenca anche `app`, `when`, `kind`, `caption`, `span`, e
 omette `action` se manca. Regola: ogni campo nuovo di `validate()` va aggiunto
 anche lì, o la GUI lo cancella in silenzio.
 
+### La barra legge un'etichetta, non una chiave
+
+`kind: meter` non ha un campo `value:` suo: il numero arriva da `label`, già
+riempita da `_resolve()` come per ogni altra tile. Così il renderer continua a
+non conoscere lo stato, e la barra eredita gratis cache e firma del layout.
+Il prezzo è che l'etichetta deve ridursi a un numero (`"62"`, `"62.0"`,
+`"62%"`): qualunque altra cosa — vuoto compreso, cioè nessuna sessione o
+sonda che tace — disegna la barra vuota con un trattino invece di sollevare.
+Una tile che sparisse farebbe ballare la pagina fissa.
+
+Per lo stesso motivo le stringhe composte le prepara la sonda e non il
+layout: `claude.lines` esce già come `+482 −91`, perché un'etichetta
+`+{claude.lines_added} −{claude.lines_removed}` a sessione chiusa
+mostrerebbe `+ −`.
+
+Nella GUI informativa e barra sono lo stesso pannello (didascalia, span,
+azione facoltativa). Un `kind` che il `<select>` non elenca non si perde al
+salvataggio — `toRaw` lo conserva — ma resta non modificabile: c'è un test
+che confronta il select con i `kind` accettati da `validate()`.
+
 ### Il display agisce su quello che gli è stato promesso
 
 `/press` e `/screen?v=` non risolvono il mazzo dal vivo: leggono quello

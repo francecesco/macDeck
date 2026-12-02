@@ -228,8 +228,11 @@ def test_claude_vivo_legge_modello_percentuale_cartella_e_branch(fake_ex, tmp_pa
     }
     c = sources.claude(fake_ex, _ctx_root(tmp_path))
     assert c == {"alive": True, "model": "Fable 5.1", "remaining": 38.4,
-                 "dir": "~/macdeck", "branch": "main", "session": "abc-123",
-                 "session_used": None, "week_used": None, "session_resets": None}
+                 "used": 61.6, "dir": "~/macdeck", "branch": "main",
+                 "session": "abc-123", "session_used": None, "week_used": None,
+                 "session_resets": None, "week_resets": None,
+                 "lines_added": None, "lines_removed": None, "lines": None,
+                 "duration": None, "api_duration": None}
 
 
 def test_claude_senza_processo_non_e_vivo_ma_i_dati_restano(fake_ex, tmp_path):
@@ -267,9 +270,7 @@ def test_claude_cancella_i_file_piu_vecchi_di_un_giorno(fake_ex, tmp_path):
 def test_claude_senza_file_e_il_valore_vuoto_non_un_fallimento(fake_ex, tmp_path):
     paths.claude_dir(tmp_path)
     c = sources.claude(fake_ex, _ctx_root(tmp_path))
-    assert c == {"alive": False, "model": None, "remaining": None,
-                 "dir": None, "branch": None, "session": None,
-                 "session_used": None, "week_used": None, "session_resets": None}
+    assert c == dict(sources.CLAUDE_EMPTY)
 
 
 def test_claude_file_malformato_vale_come_assente(fake_ex, tmp_path):
@@ -326,6 +327,7 @@ def test_claude_legge_utilizzo_sessione_settimana_e_reset(fake_ex, tmp_path):
     assert c["session_used"] == 11.0
     assert c["week_used"] == 1.0
     assert c["session_resets"] == "19:00"
+    assert c["week_resets"].endswith("19:00")
 
 
 def test_claude_senza_rate_limits_lascia_le_chiavi_vuote(fake_ex, tmp_path):
@@ -436,3 +438,37 @@ def test_chrome_senza_finestre(fake_ex):
 
 def test_chrome_e_vincolato_allapp():
     assert sources.REGISTRY["chrome"].app == ("com.google.chrome",)
+
+
+# ---------------------------------- claude: statistiche aggiuntive (contesto/cost)
+
+def test_claude_calcola_il_contesto_usato_dal_rimanente(fake_ex, tmp_path):
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", STATUS)
+    fake_ex.replies = {"pgrep": R(True, out="1\n"),
+                       "branch --show-current": R(True, out="main\n")}
+    assert sources.claude(fake_ex, _ctx_root(tmp_path))["used"] == 61.6
+
+
+def test_claude_legge_righe_e_durata_dal_blocco_cost(fake_ex, tmp_path):
+    dati = {**STATUS, "cost": {"total_lines_added": 482, "total_lines_removed": 91,
+                               "total_duration_ms": 5_000_000,
+                               "total_api_duration_ms": 123_000}}
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", dati)
+    fake_ex.replies = {"pgrep": R(True, out="1\n"),
+                       "branch --show-current": R(True, out="main\n")}
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert c["lines_added"] == 482
+    assert c["lines_removed"] == 91
+    assert c["lines"] == "+482 −91"
+    assert c["duration"] == "1h 23m"
+    assert c["api_duration"] == "2m"
+
+
+def test_claude_senza_cost_lascia_le_chiavi_vuote(fake_ex, tmp_path):
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", STATUS)
+    fake_ex.replies = {"pgrep": R(True, out="1\n"),
+                       "branch --show-current": R(True, out="main\n")}
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert c["lines_added"] is None
+    assert c["duration"] is None
+    assert c["api_duration"] is None

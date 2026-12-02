@@ -435,9 +435,12 @@ def _purge_old(dir_: Path, now: float) -> None:
             pass
 
 
-CLAUDE_EMPTY = {"alive": False, "model": None, "remaining": None,
+CLAUDE_EMPTY = {"alive": False, "model": None, "remaining": None, "used": None,
                 "dir": None, "branch": None, "session": None,
-                "session_used": None, "week_used": None, "session_resets": None}
+                "session_used": None, "week_used": None,
+                "session_resets": None, "week_resets": None,
+                "lines_added": None, "lines_removed": None, "lines": None,
+                "duration": None, "api_duration": None}
 
 
 def _percent(value) -> float | None:
@@ -453,6 +456,35 @@ def _local_hhmm(epoch) -> str | None:
         return time.strftime("%H:%M", time.localtime(float(epoch)))
     except (TypeError, ValueError, OverflowError, OSError):
         return None
+
+
+_GIORNI = ("lun", "mar", "mer", "gio", "ven", "sab", "dom")
+
+
+def _local_day_hhmm(epoch) -> str | None:
+    """Un istante Unix come 'gio 19:00' in locale: per un reset a giorni di
+    distanza, dove la sola ora sarebbe ambigua."""
+    try:
+        t = time.localtime(float(epoch))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return f"{_GIORNI[t.tm_wday]} {t.tm_hour:02d}:{t.tm_min:02d}"
+
+
+def _dur(ms) -> str | None:
+    """Millisecondi come durata compatta: '1h 23m', '23m', '45s'."""
+    try:
+        sec = int(float(ms)) // 1000
+    except (TypeError, ValueError):
+        return None
+    if sec < 0:
+        return None
+    h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m"
+    return f"{s}s"
 
 
 @source("claude", empty=CLAUDE_EMPTY, every=5.0)
@@ -495,6 +527,18 @@ def claude(ex: Executor, ctx: ProbeContext) -> dict | None:
 
     remaining = _percent(
         (data.get("context_window") or {}).get("remaining_percentage"))
+    # Il contesto "usato" e' il complemento del rimanente: una barra che si
+    # riempie lavorando e' piu' immediata di una che si svuota.
+    used = round(100.0 - remaining, 1) if remaining is not None else None
+
+    # Il blocco cost della statusLine: costo, righe toccate e tempi. Manca
+    # nelle versioni vecchie di Claude Code; allora le chiavi restano vuote.
+    costo = data.get("cost") or {}
+    la = _int_or_none(costo.get("total_lines_added"))
+    lr = _int_or_none(costo.get("total_lines_removed"))
+    # Stringa pronta "+482 −091": la formatta la sonda, cosi' la tile resta
+    # vuota (e non "+ −") quando non c'e' nessuna sessione.
+    lines = f"+{la} −{lr}" if (la is not None or lr is not None) else None
 
     # Il blocco rate_limits e' l'utilizzo del piano: la finestra di cinque
     # ore ("la sessione") e quella di sette giorni. Manca nelle versioni
@@ -514,6 +558,14 @@ def claude(ex: Executor, ctx: ProbeContext) -> dict | None:
         "week_used": _percent(sette.get("used_percentage")),
         "session_resets": _local_hhmm(cinque.get("resets_at"))
         if cinque.get("resets_at") is not None else None,
+        "week_resets": _local_day_hhmm(sette.get("resets_at"))
+        if sette.get("resets_at") is not None else None,
+        "used": used,
+        "lines_added": la,
+        "lines_removed": lr,
+        "lines": lines,
+        "duration": _dur(costo.get("total_duration_ms")),
+        "api_duration": _dur(costo.get("total_api_duration_ms")),
     }
 
 
