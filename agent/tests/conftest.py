@@ -32,3 +32,25 @@ class FakeExecutor(Executor):
 @pytest.fixture
 def fake_ex() -> FakeExecutor:
     return FakeExecutor()
+
+
+@pytest.fixture(autouse=True)
+def _niente_rete_ne_memoria(monkeypatch):
+    """Nessun test deve uscire in rete, e le memorie di modulo della sonda
+    claude (limiti dell'account, transcript, finestre) ripartono vuote."""
+    from macdeck import sources
+
+    def vietato(*a, **k):
+        raise AssertionError("un test ha provato a uscire in rete")
+
+    monkeypatch.setattr(sources, "http_get_json", vietato)
+    # Alcuni test (doctor) usano l'Executor vero: non devono poter leggere
+    # il Portachiavi di chi li lancia. Il finto risponde lo stesso, perche'
+    # guarda gli argomenti e non il percorso.
+    monkeypatch.setattr(sources, "SECURITY", "/nonexistent/security")
+    sources.reset_account_usage()
+    sources._transcript_cache.clear()
+    sources._transcript_start.clear()
+    sources._status_seen.clear()
+    sources._windows.update(root=sources._MAI, map={})
+    yield

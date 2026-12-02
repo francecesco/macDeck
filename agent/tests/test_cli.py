@@ -126,3 +126,14 @@ def test_pagine_con_app_assente_segnala_solo_le_introvabili(monkeypatch):
         {"name": "Boh", "app": ["Inesistente"], "slots": []},
     ]})
     assert cli.pagine_con_app_assente(layout) == [("Boh", "inesistente")]
+
+
+def test_doctor_dice_se_i_limiti_si_leggono_dallaccount(fake_ex, monkeypatch):
+    from macdeck import sources
+    assert cli.claude_account_status(fake_ex)[0] is False
+    sources.reset_account_usage()
+    monkeypatch.setattr(sources, "_fetch_usage", lambda ex, now: {
+        "session_used": 21.0, "week_used": None,
+        "session_resets": "20:00", "week_resets": None})
+    ok, msg = cli.claude_account_status(fake_ex)
+    assert ok and "sessione 21%" in msg and "settimana —" in msg

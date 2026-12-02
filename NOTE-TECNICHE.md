@@ -773,6 +773,53 @@ azione facoltativa). Un `kind` che il `<select>` non elenca non si perde al
 salvataggio — `toRaw` lo conserva — ma resta non modificabile: c'è un test
 che confronta il select con i `kind` accettati da `validate()`.
 
+### La statusLine esiste solo nel terminale
+
+Il ponte con Claude Code era la statusLine e basta, e funzionava finché si
+lavorava in iTerm. Orca lancia `claude --output-format stream-json`: nessuna
+interfaccia, nessuna statusLine, nessun file. L'app desktop idem. Risultato:
+barre vuote proprio mentre il piano si consumava. Verificato guardando i
+processi (`ps`) e la data dell'ultimo file in `~/.config/macdeck/claude`,
+fermo da ore con cinque sessioni Orca al lavoro.
+
+Le due finestre del piano non sono un dato di sessione: sono dell'account.
+Si leggono da `GET https://api.anthropic.com/api/oauth/usage` (header
+`anthropic-beta: oauth-2025-04-20`), l'endpoint dietro `/usage`, col token
+OAuth che Claude Code salva nel Portachiavi alla voce
+`Claude Code-credentials`. La risposta ha `five_hour` e `seven_day`, ciascuno
+con `utilization` (percento) e `resets_at` (ISO 8601, UTC). Cose da sapere:
+
+- `security find-generic-password -s "Claude Code-credentials" -w` non apre
+  nessuna finestra di conferma, nemmeno dal LaunchAgent: la voce l'ha creata
+  `security` stesso, che è quindi già nella sua lista di accesso;
+- il token **non va rinnovato** da qui: il rinnovo ruota il refresh token e
+  Claude Code si ritroverebbe scollegato. Se `expiresAt` è passato non si
+  chiama affatto, ci penserà la prossima sessione;
+- il token non passa da `curl`: in argv lo leggerebbe chiunque con `ps`. È
+  l'unica richiesta HTTP dell'agent verso l'esterno e sta in
+  `sources.http_get_json`, che i test sostituiscono — e che `conftest.py`
+  vieta a tutti gli altri, insieme alla lettura del Portachiavi vero;
+- la sonda gira ogni 5 s ma la rete si tocca ogni 120, anche dopo un
+  fallimento. Il giro delle sonde è un thread solo: una chiamata che scade
+  (4 s) ferma anche volume e brano, quindi deve essere rara.
+
+Per i dati di sessione fuori dal terminale resta il transcript
+(`~/.claude/projects/<progetto>/<sessione>.jsonl`). Trappole:
+
+- le righe arrivano a megabyte (i blob delle richieste): si legge la coda
+  (256 KB, poi 2 e 16 MB solo se non basta) e si decodificano solo le righe
+  che contengono `"type":"assistant"`. Il risultato si ricorda per
+  (file, data, dimensione): un file fermo non si rilegge;
+- il transcript non dice la dimensione della finestra. `claude-fable-5-2` nel
+  terminale ne ha una da un milione di token: con 200k presi per buoni, 168k
+  token facevano l'84% invece del 17. La dimensione si impara da qualunque
+  JSON della statusLine e si tiene in `cache/claude-windows.json`;
+- con più sessioni al lavoro "l'ultima che ha scritto" cambia a ogni giro, e
+  ogni cambio ridisegna la pagina. La sessione in mostra resta finché non
+  tace per 90 s (`CLAUDE_STICKY_S`);
+- una sessione nata nel terminale e ripresa in Orca ha una statusLine vecchia
+  e un transcript fresco: oltre 120 s di distacco fa fede il transcript.
+
 ### Il display agisce su quello che gli è stato promesso
 
 `/press` e `/screen?v=` non risolvono il mazzo dal vivo: leggono quello

@@ -100,6 +100,22 @@ CLAUDE_STATUSLINE_SNIPPET = (
 )
 
 
+def claude_account_status(ex) -> tuple[bool, str]:
+    """Se i limiti del piano si leggono dall'account, senza passare da una
+    sessione: e' quello che tiene piene le barre fuori dal terminale."""
+    from . import sources
+    uso = sources.account_usage(ex, time.time())
+    if uso is None:
+        return False, (
+            "limiti del piano Claude non leggibili dall'account (token assente o\n"
+            "       scaduto nel Portachiavi, oppure rete): restano quelli della statusLine")
+
+    def pct(v):
+        return "—" if v is None else f"{round(v)}%"
+    return True, (f"limiti del piano Claude dall'account: sessione "
+                  f"{pct(uso['session_used'])}, settimana {pct(uso['week_used'])}")
+
+
 def claude_bridge_status(root: Path | None) -> tuple[bool, str]:
     """Se la statusLine di Claude Code sta lasciando i suoi file."""
     from .sources import CLAUDE_STALE_S, newest_claude_file
@@ -165,6 +181,8 @@ def _doctor(args) -> int:
 
     ok_ponte, msg = claude_bridge_status(args.root)
     print(f"  {'OK' if ok_ponte else '--'}   {msg}")
+    ok_conto, msg = claude_account_status(ex)
+    print(f"  {'OK' if ok_conto else '--'}   {msg}")
 
     if icons.mdi_available(args.root):
         print("  OK   font MDI presente")

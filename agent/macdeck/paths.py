@@ -40,6 +40,14 @@ def claude_dir(root: Path | None = None) -> Path:
     return _subdir("claude", root)
 
 
+def claude_projects_dir(root: Path | None = None) -> Path:
+    """Dove Claude Code scrive i transcript, una cartella per progetto. Non e'
+    roba nostra: non si crea e non ci si scrive. Nei test sta sotto `root`."""
+    if root is not None:
+        return root / "claude-projects"
+    return Path.home() / ".claude" / "projects"
+
+
 def layout_file(root: Path | None = None) -> Path:
     return config_dir(root) / "layout.yaml"
 

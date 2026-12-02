@@ -248,6 +248,28 @@ input=$(cat); mkdir -p ~/.config/macdeck/claude; printf '%s' "$input" > ~/.confi
 `macdeck doctor` dice se i file arrivano. Con più sessioni aperte il deck mostra
 l'ultima con cui hai parlato.
 
+La statusLine però esiste **solo nel terminale**. Per tutto il resto l'agent ha
+altre due fonti, che non richiedono nessuna configurazione:
+
+- **I limiti del piano** (`claude.session_used`, `claude.week_used` e i due
+  reset) sono dell'account, non della sessione: l'agent li chiede ogni due
+  minuti allo stesso endpoint che usa `/usage`, col token che Claude Code tiene
+  nel Portachiavi (`Claude Code-credentials`). Valgono quindi anche lavorando
+  in Orca o nell'app desktop. Il token viene solo letto — mai rinnovato, mai
+  scritto su disco — e parte solo verso `api.anthropic.com`. Se è scaduto
+  (nessuna sessione di Claude Code da ore) o la rete manca, restano i valori
+  della statusLine; dopo un quarto d'ora senza risposta le barre si svuotano.
+- **Le sessioni senza interfaccia** (Orca lancia `claude` senza statusLine) si
+  leggono dalla coda del transcript in `~/.claude/projects`: modello, cartella,
+  branch, durata e contesto usato. Si leggono solo i metadati dell'ultima
+  risposta, mai il testo. Il contesto è una **stima**: il transcript non dice
+  quanto è grande la finestra del modello, l'agent la impara dalla statusLine
+  la prima volta che la vede e altrimenti assume 200k token. Righe e tempo
+  d'API fuori dal terminale restano vuoti.
+
+`macdeck doctor` ha una riga anche per questo: dice se i limiti arrivano
+dall'account.
+
 ### Tipi di azione
 
 | Tipo | Campi | Note |
@@ -279,6 +301,9 @@ immagine) · `emoji:` (a colori) · `text:` (fino a 3 caratteri).
 - **Il brano in riproduzione si legge solo da Spotify e Music.** Su macOS recente
   MediaRemote è chiuso, quindi non esiste un "now playing" di sistema leggibile
   senza helper esterni. L'audio da browser non è visibile: è un limite, non un bug.
+- **I limiti del piano Claude vengono da un endpoint non documentato.** È quello
+  che usa Claude Code stesso, ma può cambiare senza preavviso: in quel caso le
+  barre tornano ai valori della statusLine, cioè piene solo nel terminale.
 - **Il deck è muto fuori dalla LAN del Mac.** È un accessorio da scrivania; il
   display mostra "Mac non raggiungibile" invece di fallire in silenzio.
 - **Ogni keystroke costa ~60-100 ms** perché passa da `osascript`. Se diventasse
@@ -297,7 +322,7 @@ immagine) · `emoji:` (a colori) · `text:` (fino a 3 caratteri).
 ## Test
 
 ```bash
-cd agent && .venv/bin/python -m pytest        # 438 test (1 skipped), nessun hardware richiesto
+cd agent && .venv/bin/python -m pytest        # 459 test (1 skipped), nessun hardware richiesto
 ```
 
 Il 90% del sistema è testabile senza il display: `executor.py` è l'unico modulo

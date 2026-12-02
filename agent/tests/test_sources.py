@@ -1,4 +1,5 @@
 import json
+import re
 import os
 import time
 from pathlib import Path
@@ -472,3 +473,242 @@ def test_claude_senza_cost_lascia_le_chiavi_vuote(fake_ex, tmp_path):
     assert c["lines_added"] is None
     assert c["duration"] is None
     assert c["api_duration"] is None
+
+
+# ------------------------------------------- claude: limiti dell'account
+
+USO = {
+    "five_hour": {"utilization": 21.0, "resets_at": "2026-12-02T19:00:00.747562+00:00"},
+    "seven_day": {"utilization": 32.0, "resets_at": "2026-12-06T02:00:00.747589+00:00"},
+    "seven_day_opus": None,
+}
+
+
+def _portachiavi(scade_fra_s=3600, token="tok-segreto"):
+    return R(True, out=json.dumps({"claudeAiOauth": {
+        "accessToken": token, "refreshToken": "non-si-tocca",
+        "expiresAt": int((time.time() + scade_fra_s) * 1000)}}))
+
+
+def _rete(monkeypatch, risposta):
+    chiamate = []
+
+    def finta(url, headers, timeout=4.0):
+        chiamate.append((url, dict(headers)))
+        return risposta() if callable(risposta) else risposta
+
+    monkeypatch.setattr(sources, "http_get_json", finta)
+    return chiamate
+
+
+def test_i_limiti_arrivano_dallaccount_anche_senza_nessuna_sessione(
+        fake_ex, tmp_path, monkeypatch):
+    # E' il caso dell'app desktop: nessuna statusLine, nessun transcript.
+    fake_ex.replies = {"find-generic-password": _portachiavi()}
+    chiamate = _rete(monkeypatch, USO)
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert c["session_used"] == 21.0
+    assert c["week_used"] == 32.0
+    assert re.fullmatch(r"\d\d:\d\d", c["session_resets"])
+    assert re.fullmatch(r"(lun|mar|mer|gio|ven|sab|dom) \d\d:\d\d", c["week_resets"])
+    assert c["alive"] is False and c["model"] is None
+    url, headers = chiamate[0]
+    assert url == "https://api.anthropic.com/api/oauth/usage"
+    assert headers["Authorization"] == "Bearer tok-segreto"
+
+
+def test_il_token_non_finisce_mai_in_argv(fake_ex, tmp_path, monkeypatch):
+    fake_ex.replies = {"find-generic-password": _portachiavi()}
+    _rete(monkeypatch, USO)
+    sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert not any("tok-segreto" in " ".join(c) for c in fake_ex.calls)
+
+
+def test_i_limiti_dellaccount_vincono_su_quelli_della_statusline(
+        fake_ex, tmp_path, monkeypatch):
+    dati = {**STATUS, "rate_limits": {"five_hour": {"used_percentage": 3},
+                                      "seven_day": {"used_percentage": 4}}}
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", dati)
+    fake_ex.replies = {"find-generic-password": _portachiavi(),
+                       "pgrep": R(True, out="1\n")}
+    _rete(monkeypatch, USO)
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert (c["session_used"], c["week_used"]) == (21.0, 32.0)
+    assert c["model"] == "Fable 5.1"
+
+
+def test_senza_risposta_restano_i_limiti_della_statusline(
+        fake_ex, tmp_path, monkeypatch):
+    dati = {**STATUS, "rate_limits": {"five_hour": {"used_percentage": 3},
+                                      "seven_day": {"used_percentage": 4}}}
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", dati)
+    fake_ex.replies = {"find-generic-password": _portachiavi()}
+    _rete(monkeypatch, None)
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert (c["session_used"], c["week_used"]) == (3.0, 4.0)
+
+
+def test_la_rete_si_tocca_una_volta_ogni_due_minuti(fake_ex, tmp_path, monkeypatch):
+    fake_ex.replies = {"find-generic-password": _portachiavi()}
+    chiamate = _rete(monkeypatch, USO)
+    for _ in range(5):
+        assert sources.claude(fake_ex, _ctx_root(tmp_path))["session_used"] == 21.0
+    assert len(chiamate) == 1
+
+
+def test_anche_un_fallimento_aspetta_due_minuti(fake_ex, tmp_path, monkeypatch):
+    fake_ex.replies = {"find-generic-password": _portachiavi()}
+    chiamate = _rete(monkeypatch, None)
+    for _ in range(5):
+        assert sources.claude(fake_ex, _ctx_root(tmp_path))["session_used"] is None
+    assert len(chiamate) == 1
+
+
+def test_un_token_scaduto_non_parte(fake_ex, tmp_path, monkeypatch):
+    fake_ex.replies = {"find-generic-password": _portachiavi(scade_fra_s=-60)}
+    chiamate = _rete(monkeypatch, USO)
+    assert sources.claude(fake_ex, _ctx_root(tmp_path))["session_used"] is None
+    assert chiamate == []
+
+
+def test_senza_portachiavi_non_si_esce_in_rete(fake_ex, tmp_path, monkeypatch):
+    fake_ex.replies = {"find-generic-password": R(False, error="not found")}
+    chiamate = _rete(monkeypatch, USO)
+    assert sources.claude(fake_ex, _ctx_root(tmp_path)) == dict(sources.CLAUDE_EMPTY)
+    assert chiamate == []
+
+
+def test_una_risposta_di_forma_ignota_vale_come_nessuna(fake_ex, tmp_path, monkeypatch):
+    fake_ex.replies = {"find-generic-password": _portachiavi()}
+    _rete(monkeypatch, {"qualcosaltro": 1})
+    assert sources.claude(fake_ex, _ctx_root(tmp_path))["session_used"] is None
+
+
+def test_lultima_risposta_buona_dura_un_quarto_dora(fake_ex, tmp_path, monkeypatch):
+    fake_ex.replies = {"find-generic-password": _portachiavi()}
+    risposte = [USO]
+    _rete(monkeypatch, lambda: risposte.pop(0) if risposte else None)
+    t0 = time.time()
+    assert sources.account_usage(fake_ex, t0)["session_used"] == 21.0
+    assert sources.account_usage(fake_ex, t0 + 300)["session_used"] == 21.0
+    assert sources.account_usage(fake_ex, t0 + sources.USAGE_KEEP_S + 200) is None
+
+
+# --------------------------------------- claude: sessioni senza statusLine
+
+def _transcript(root, sid, *, modello="claude-opus-5-5", tokens=50_000,
+                cwd=None, eta_s=0, progetto="-Users-x-prog", extra=()):
+    d = paths.claude_projects_dir(root) / progetto
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{sid}.jsonl"
+    righe = [
+        {"type": "session-owner", "sessionId": sid},
+        {"type": "user", "timestamp": "2026-12-02T10:00:00.000Z",
+         "message": {"role": "user", "content": "testo privato"}},
+        {"type": "assistant", "isSidechain": False,
+         "timestamp": "2026-12-02T11:23:00.000Z",
+         "cwd": cwd or str(Path.home() / "lavoro"), "gitBranch": "feature",
+         "sessionId": sid,
+         "message": {"model": modello, "usage": {
+             "input_tokens": 2, "cache_read_input_tokens": tokens - 2,
+             "cache_creation_input_tokens": 0, "output_tokens": 999}}},
+        *extra,
+    ]
+    p.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in righe) + "\n")
+    if eta_s:
+        t = time.time() - eta_s
+        os.utime(p, (t, t))
+    return p
+
+
+def test_una_sessione_senza_statusline_si_legge_dal_transcript(fake_ex, tmp_path):
+    _transcript(tmp_path, "orca-1")
+    fake_ex.replies = {"pgrep": R(True, out="1\n")}
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert c["alive"] is True
+    assert c["model"] == "Opus 5.5"
+    assert c["used"] == 25.0 and c["remaining"] == 75.0     # 50k su 200k
+    assert c["dir"] == "~/lavoro" and c["branch"] == "feature"
+    assert c["session"] == "orca-1"
+    assert c["duration"] == "1h 23m"
+    assert c["lines"] is None and c["api_duration"] is None
+
+
+def test_il_transcript_ignora_subagenti_e_risposte_sintetiche(fake_ex, tmp_path):
+    _transcript(tmp_path, "orca-1", extra=(
+        {"type": "assistant", "isSidechain": True,
+         "message": {"model": "claude-haiku-5-5", "usage": {"input_tokens": 1}}},
+        {"type": "assistant", "isSidechain": False,
+         "message": {"model": "<synthetic>", "usage": {"input_tokens": 0}}},
+        {"type": "user", "message": {"content": '"type":"assistant" citato'}},
+    ))
+    assert sources.claude(fake_ex, _ctx_root(tmp_path))["model"] == "Opus 5.5"
+
+
+def test_la_finestra_si_impara_dalla_statusline_e_si_ricorda(fake_ex, tmp_path):
+    # Senza saperla, 50k token su un modello da un milione sembrerebbero il 25%.
+    dati = {**STATUS, "model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"},
+            "context_window": {"remaining_percentage": 90.0,
+                               "context_window_size": 1_000_000}}
+    f = _scrivi(paths.claude_dir(tmp_path), "term-1", dati, eta_s=3600)
+    _transcript(tmp_path, "orca-0")          # in mostra c'e' gia' un'altra sessione
+    sources.claude(fake_ex, _ctx_root(tmp_path))
+    sources._windows.update(root=sources._MAI, map={})       # come dopo un riavvio
+    f.unlink()                               # e la statusLine nel frattempo e' sparita
+    _transcript(tmp_path, "orca-1")
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert c["session"] == "orca-1" and c["used"] == 5.0
+
+
+def test_oltre_duecentomila_token_la_finestra_e_quella_grande(fake_ex, tmp_path):
+    _transcript(tmp_path, "orca-1", tokens=300_000)
+    assert sources.claude(fake_ex, _ctx_root(tmp_path))["used"] == 30.0
+
+
+def test_la_statusline_fa_fede_se_e_al_passo_col_transcript(fake_ex, tmp_path):
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", STATUS, eta_s=20)
+    _transcript(tmp_path, "abc-123")
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert c["model"] == "Fable 5.1" and c["used"] == 61.6
+
+
+def test_una_statusline_rimasta_indietro_cede_al_transcript(fake_ex, tmp_path):
+    # Sessione nata nel terminale e ripresa in Orca.
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", STATUS, eta_s=3600)
+    _transcript(tmp_path, "abc-123")
+    c = sources.claude(fake_ex, _ctx_root(tmp_path))
+    assert c["model"] == "Opus 5.5" and c["used"] == 25.0
+
+
+def test_vince_la_sessione_che_ha_scritto_per_ultima(fake_ex, tmp_path):
+    _scrivi(paths.claude_dir(tmp_path), "abc-123", STATUS, eta_s=600)
+    _transcript(tmp_path, "abc-123", eta_s=600)
+    _transcript(tmp_path, "orca-1", eta_s=200)
+    assert sources.claude(fake_ex, _ctx_root(tmp_path))["session"] == "orca-1"
+
+
+def test_la_sessione_in_mostra_resta_finche_e_attiva(fake_ex, tmp_path):
+    # Due sessioni al lavoro insieme: senza questo la pagina cambierebbe
+    # faccia a ogni giro.
+    _transcript(tmp_path, "orca-1", eta_s=30)
+    _transcript(tmp_path, "orca-2", modello="claude-fable-5-2")
+    ctx = sources.ProbeContext(running=frozenset(), now=0.0, root=tmp_path,
+                               last={"session": "orca-1"})
+    assert sources.claude(fake_ex, ctx)["session"] == "orca-1"
+    os.utime(paths.claude_projects_dir(tmp_path) / "-Users-x-prog" / "orca-1.jsonl",
+             (time.time() - 600,) * 2)
+    assert sources.claude(fake_ex, ctx)["session"] == "orca-2"
+
+
+def test_un_transcript_illeggibile_vale_come_assente(fake_ex, tmp_path):
+    d = paths.claude_projects_dir(tmp_path) / "-p"
+    d.mkdir(parents=True)
+    (d / "rotto.jsonl").write_text("non e' json\n")
+    assert sources.claude(fake_ex, _ctx_root(tmp_path)) == dict(sources.CLAUDE_EMPTY)
+
+
+def test_nomi_dei_modelli_dal_loro_id():
+    assert sources._model_name("claude-fable-5-2") == "Fable 5.2"
+    assert sources._model_name("claude-sonnet-4-5-20250929") == "Sonnet 4.5"
+    assert sources._model_name("claude-3-5-haiku-20241022") == "Haiku 3.5"
+    assert sources._model_name(None) is None

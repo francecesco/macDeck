@@ -19,7 +19,9 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -487,33 +489,302 @@ def _dur(ms) -> str | None:
     return f"{s}s"
 
 
-@source("claude", empty=CLAUDE_EMPTY, every=5.0)
-def claude(ex: Executor, ctx: ProbeContext) -> dict | None:
-    """Modello, contesto rimanente, cartella e utilizzo del piano dell'ultima
-    sessione di Claude Code con cui si e' parlato.
+# ---- limiti dell'account
 
-    I dati li scrive la statusLine dell'utente in un file per sessione (vedi
-    README, "Il ponte con Claude Code"): l'agent non legge i transcript, che
-    sono grandi e privati. Vince il file piu' recente: con piu' sessioni
-    aperte e' quasi sempre quella davanti.
-    """
-    dir_ = paths.claude_dir(ctx.root)
-    now = time.time()
-    _purge_old(dir_, now)
-    f = newest_claude_file(dir_)
-    if f is None:
-        return dict(CLAUDE_EMPTY)
+# La finestra di cinque ore e quella di sette giorni sono dell'ACCOUNT, non
+# della sessione: valgono uguali nel terminale, in Orca e nell'app desktop.
+# La statusLine pero' esiste solo nel terminale, quindi chi lavora altrove
+# lascerebbe le barre vuote. Le chiediamo allo stesso endpoint che usa
+# `/usage` di Claude Code, col token che Claude Code tiene nel Portachiavi.
+#
+# Tre limiti voluti:
+# - il token si legge e basta: mai rinnovato (rinnovarlo ruoterebbe il
+#   refresh token sotto i piedi di Claude Code) e mai scritto su disco;
+# - parte solo verso api.anthropic.com, in un header e non in argv, dove
+#   `ps` lo mostrerebbe a chiunque;
+# - l'endpoint non e' documentato: se cambia, le chiavi tornano a quelle
+#   della statusLine o restano vuote. Nient'altro si rompe.
+SECURITY = "/usr/bin/security"
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+USAGE_BETA = "oauth-2025-04-20"
+USAGE_EVERY_S = 120.0         # un tentativo ogni due minuti, riuscito o no
+USAGE_KEEP_S = 15 * 60        # oltre, l'ultima risposta buona non vale piu'
+
+_usage: dict = {"at": -1e12, "ok_at": -1e12, "value": None}
+
+
+def reset_account_usage() -> None:
+    _usage.update(at=-1e12, ok_at=-1e12, value=None)
+
+
+def http_get_json(url: str, headers: dict, timeout: float = 4.0) -> dict | None:
+    """GET che non solleva mai. Unico punto dell'agent che esce dalla LAN."""
     try:
-        data = json.loads(f.read_text())
-        eta = now - f.stat().st_mtime
-    except (OSError, ValueError):
-        return dict(CLAUDE_EMPTY)
-    if not isinstance(data, dict):
-        return dict(CLAUDE_EMPTY)
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+    except Exception:  # noqa: BLE001 - rete assente, 401, JSON rotto: tutto None
+        return None
+    return data if isinstance(data, dict) else None
 
-    processo = ex.run([PGREP, "-x", "claude"], timeout=2.0)
-    alive = processo.ok and eta <= CLAUDE_STALE_S
 
+def _oauth_token(ex: Executor, now: float) -> str | None:
+    r = ex.run([SECURITY, "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+               timeout=3.0)
+    if not r.ok:
+        return None
+    try:
+        oauth = json.loads(r.out).get("claudeAiOauth") or {}
+    except (ValueError, AttributeError):
+        return None
+    token = oauth.get("accessToken")
+    if not token or not isinstance(token, str):
+        return None
+    # Scaduto: lo rinnovera' Claude Code alla prossima sessione. Mandarlo
+    # comunque sarebbe un 401 garantito ogni due minuti.
+    scade = _percent(oauth.get("expiresAt"))
+    if scade is not None and scade / 1000.0 <= now:
+        return None
+    return token
+
+
+def _iso_epoch(value) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _fetch_usage(ex: Executor, now: float) -> dict | None:
+    token = _oauth_token(ex, now)
+    if token is None:
+        return None
+    data = http_get_json(USAGE_URL, {
+        "Authorization": f"Bearer {token}",
+        "anthropic-beta": USAGE_BETA,
+        "Accept": "application/json",
+        "User-Agent": "macdeck",
+    })
+    if data is None:
+        return None
+    cinque = data.get("five_hour") if isinstance(data.get("five_hour"), dict) else {}
+    sette = data.get("seven_day") if isinstance(data.get("seven_day"), dict) else {}
+    out = {
+        "session_used": _percent(cinque.get("utilization")),
+        "week_used": _percent(sette.get("utilization")),
+        "session_resets": _local_hhmm(_iso_epoch(cinque.get("resets_at"))),
+        "week_resets": _local_day_hhmm(_iso_epoch(sette.get("resets_at"))),
+    }
+    # Una risposta 200 senza nessuna delle due finestre e' una forma che non
+    # conosciamo: meglio il ripiego che quattro None presi per buoni.
+    if out["session_used"] is None and out["week_used"] is None:
+        return None
+    return out
+
+
+def account_usage(ex: Executor, now: float) -> dict | None:
+    """Utilizzo del piano, o None se non si riesce a sapere.
+
+    La sonda gira ogni cinque secondi ma la rete si tocca ogni due minuti:
+    nel mezzo vale l'ultima risposta, che dopo un quarto d'ora di fallimenti
+    si butta (un reset passato lascerebbe in mostra un numero falso).
+    """
+    if now - _usage["at"] >= USAGE_EVERY_S:
+        _usage["at"] = now
+        fresh = _fetch_usage(ex, now)
+        if fresh is not None:
+            _usage.update(value=fresh, ok_at=now)
+    if _usage["value"] is not None and now - _usage["ok_at"] <= USAGE_KEEP_S:
+        return dict(_usage["value"])
+    return None
+
+
+# ---- sessioni senza statusLine: i transcript
+
+# Orca lancia `claude --output-format stream-json`, senza interfaccia e quindi
+# senza statusLine: di quelle sessioni l'unica traccia su disco e' il
+# transcript in ~/.claude/projects. Se ne legge la coda, e solo i metadati
+# dell'ultima risposta (modello, token del prompt, cartella, branch): mai il
+# testo. Il contesto usato e' una STIMA: il transcript non dice quanto e'
+# grande la finestra, la si impara dalla statusLine quando capita di vederla.
+CLAUDE_STICKY_S = 90.0        # una sessione attiva non si lascia per un'altra
+STATUS_LAG_S = 120.0          # statusLine piu' vecchia del transcript di cosi' tanto: non fa fede
+TRANSCRIPT_TAILS = (256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024)
+WINDOW_DEFAULT = 200_000
+WINDOW_LARGE = 1_000_000
+
+_transcript_cache: dict = {}     # (path, mtime, size) -> metadati, una voce sola
+_transcript_start: dict = {}     # path -> istante del primo evento
+_MAI = object()
+_windows: dict = {"root": _MAI, "map": {}}     # root per cui la mappa e' stata letta
+
+
+def _files_by_session(paths_: list[Path]) -> dict[str, tuple[float, Path]]:
+    out: dict[str, tuple[float, Path]] = {}
+    for p in paths_:
+        try:
+            m = p.stat().st_mtime
+        except OSError:
+            continue
+        if p.stem not in out or m > out[p.stem][0]:
+            out[p.stem] = (m, p)
+    return out
+
+
+def _transcripts(dir_: Path) -> dict[str, tuple[float, Path]]:
+    """Un transcript per sessione: <progetto>/<sessione>.jsonl. Quelli dei
+    subagenti stanno piu' in profondita' e restano fuori."""
+    try:
+        return _files_by_session(list(dir_.glob("*/*.jsonl")))
+    except OSError:
+        return {}
+
+
+def _windows_file(root: Path | None) -> Path:
+    return paths.cache_dir(root) / "claude-windows.json"
+
+
+def _windows_map(root: Path | None) -> dict:
+    if _windows["root"] != root:
+        try:
+            m = json.loads(_windows_file(root).read_text())
+        except (OSError, ValueError):
+            m = {}
+        _windows.update(root=root, map=m if isinstance(m, dict) else {})
+    return _windows["map"]
+
+
+def _learn_window(root: Path | None, model_id, size) -> None:
+    size = _int_or_none(size)
+    if not model_id or not size or size <= 0:
+        return
+    m = _windows_map(root)
+    if m.get(model_id) != size:
+        m[model_id] = size
+        try:
+            _windows_file(root).write_text(json.dumps(m))
+        except OSError:
+            pass
+
+
+_status_seen: set = set()       # (path, mtime) gia' guardati per la finestra
+
+
+def _learn_windows_from(stato: dict, root: Path | None) -> None:
+    """Ogni JSON della statusLine dice quanto e' grande la finestra del suo
+    modello, anche se la sessione in mostra e' un'altra: si guardano tutti,
+    una volta per scrittura."""
+    for m, f in stato.values():
+        key = (str(f), m)
+        if key in _status_seen:
+            continue
+        if len(_status_seen) > 256:
+            _status_seen.clear()
+        _status_seen.add(key)
+        data = _read_status(f)
+        if data:
+            _learn_window(root, (data.get("model") or {}).get("id"),
+                          (data.get("context_window") or {}).get("context_window_size"))
+
+
+def _window_for(root: Path | None, model_id: str | None, tokens: int) -> int:
+    size = _int_or_none(_windows_map(root).get(model_id))
+    if size and size >= tokens:
+        return size
+    return WINDOW_LARGE if tokens > WINDOW_DEFAULT else WINDOW_DEFAULT
+
+
+def _model_name(model_id) -> str | None:
+    """'claude-fable-5-2' -> 'Fable 5.2'; '…-sonnet-20250101' perde la data."""
+    if not model_id or not isinstance(model_id, str):
+        return None
+    parti = [x for x in model_id.split("-") if x and x != "claude"]
+    nomi = [x for x in parti if not x.isdigit()]
+    numeri = [x for x in parti if x.isdigit() and len(x) < 6]
+    if not nomi:
+        return model_id
+    return (" ".join(n.capitalize() for n in nomi)
+            + (" " + ".".join(numeri) if numeri else ""))
+
+
+def _last_reply(path: Path, size: int) -> dict | None:
+    """L'ultima risposta del modello nella coda del file, dal fondo."""
+    for tail in TRANSCRIPT_TAILS:
+        try:
+            with path.open("rb") as f:
+                f.seek(max(0, size - tail))
+                chunk = f.read()
+        except OSError:
+            return None
+        for line in reversed(chunk.split(b"\n")):
+            # Le righe sono anche megabyte (blob delle richieste): si
+            # decodifica solo cio' che dichiara di essere una risposta.
+            if b'"type":"assistant"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue          # la prima riga della coda e' quasi sempre mozza
+            if not isinstance(e, dict) or e.get("type") != "assistant" \
+                    or e.get("isSidechain"):
+                continue
+            msg = e.get("message") or {}
+            uso = msg.get("usage")
+            modello = msg.get("model")
+            if not isinstance(uso, dict) or not modello or modello.startswith("<"):
+                continue
+            tokens = sum(_int_or_none(uso.get(k)) or 0 for k in (
+                "input_tokens", "cache_read_input_tokens",
+                "cache_creation_input_tokens"))
+            return {"model_id": modello, "tokens": tokens,
+                    "cwd": e.get("cwd") or None,
+                    "branch": e.get("gitBranch") or None,
+                    "at": _iso_epoch(e.get("timestamp"))}
+        if tail >= size:
+            break
+    return None
+
+
+def _first_timestamp(path: Path) -> float | None:
+    key = str(path)
+    if key not in _transcript_start:
+        if len(_transcript_start) > 64:
+            _transcript_start.clear()
+        inizio = None
+        try:
+            with path.open("rb") as f:
+                testa = f.read(256 * 1024)
+        except OSError:
+            testa = b""
+        m = re.search(rb'"timestamp":"([^"]+)"', testa)
+        if m:
+            inizio = _iso_epoch(m.group(1).decode("ascii", "replace"))
+        _transcript_start[key] = inizio
+    return _transcript_start[key]
+
+
+def read_transcript(path: Path) -> dict | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_mtime, st.st_size)
+    if key not in _transcript_cache:
+        _transcript_cache.clear()
+        _transcript_cache[key] = _last_reply(path, st.st_size)
+    return _transcript_cache[key]
+
+
+def _short_home(cwd: str | None) -> str | None:
+    home = str(Path.home())
+    if cwd and (cwd == home or cwd.startswith(home + "/")):
+        return "~" + cwd[len(home):]
+    return cwd
+
+
+def _from_status(ex: Executor, data: dict, root: Path | None) -> dict:
+    """I campi di sessione dal JSON che la statusLine ha lasciato."""
     cwd = ((data.get("workspace") or {}).get("current_dir")
            or data.get("cwd") or None)
     branch = None
@@ -521,12 +792,11 @@ def claude(ex: Executor, ctx: ProbeContext) -> dict | None:
         g = ex.run([GIT, "-C", cwd, "branch", "--show-current"], timeout=2.0)
         if g.ok and g.out.strip():
             branch = g.out.strip()
-    home = str(Path.home())
-    if cwd and (cwd == home or cwd.startswith(home + "/")):
-        cwd = "~" + cwd[len(home):]
 
-    remaining = _percent(
-        (data.get("context_window") or {}).get("remaining_percentage"))
+    finestra = data.get("context_window") or {}
+    modello = data.get("model") or {}
+    _learn_window(root, modello.get("id"), finestra.get("context_window_size"))
+    remaining = _percent(finestra.get("remaining_percentage"))
     # Il contesto "usato" e' il complemento del rimanente: una barra che si
     # riempie lavorando e' piu' immediata di una che si svuota.
     used = round(100.0 - remaining, 1) if remaining is not None else None
@@ -540,18 +810,17 @@ def claude(ex: Executor, ctx: ProbeContext) -> dict | None:
     # vuota (e non "+ −") quando non c'e' nessuna sessione.
     lines = f"+{la} −{lr}" if (la is not None or lr is not None) else None
 
-    # Il blocco rate_limits e' l'utilizzo del piano: la finestra di cinque
-    # ore ("la sessione") e quella di sette giorni. Manca nelle versioni
-    # vecchie di Claude Code: allora le chiavi restano vuote.
+    # Il blocco rate_limits e' l'utilizzo del piano visto dalla sessione:
+    # serve da ripiego quando l'endpoint dell'account non risponde.
     limiti = data.get("rate_limits") or {}
     cinque = limiti.get("five_hour") or {}
     sette = limiti.get("seven_day") or {}
 
     return {
-        "alive": bool(alive),
-        "model": (data.get("model") or {}).get("display_name") or None,
+        "model": modello.get("display_name") or None,
         "remaining": remaining,
-        "dir": cwd,
+        "used": used,
+        "dir": _short_home(cwd),
         "branch": branch,
         "session": data.get("session_id") or None,
         "session_used": _percent(cinque.get("used_percentage")),
@@ -560,13 +829,118 @@ def claude(ex: Executor, ctx: ProbeContext) -> dict | None:
         if cinque.get("resets_at") is not None else None,
         "week_resets": _local_day_hhmm(sette.get("resets_at"))
         if sette.get("resets_at") is not None else None,
-        "used": used,
         "lines_added": la,
         "lines_removed": lr,
         "lines": lines,
         "duration": _dur(costo.get("total_duration_ms")),
         "api_duration": _dur(costo.get("total_api_duration_ms")),
     }
+
+
+def _from_transcript(sid: str, path: Path, root: Path | None) -> dict | None:
+    """Gli stessi campi, per quel che un transcript sa dire. Righe e tempo
+    d'API non ci sono: restano vuoti."""
+    r = read_transcript(path)
+    if r is None:
+        return None
+    size = _window_for(root, r["model_id"], r["tokens"])
+    used = float(min(100, round(100.0 * r["tokens"] / size)))
+    inizio = _first_timestamp(path)
+    durata = None
+    if inizio is not None and r["at"] is not None and r["at"] >= inizio:
+        durata = _dur((r["at"] - inizio) * 1000.0)
+    return {
+        "model": _model_name(r["model_id"]),
+        "remaining": 100.0 - used,
+        "used": used,
+        "dir": _short_home(r["cwd"]),
+        "branch": r["branch"],
+        "session": sid,
+        "duration": durata,
+    }
+
+
+def _read_status(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _pick_session(stato: dict, trans: dict, last: str | None, now: float) -> str | None:
+    """La sessione con cui si sta parlando: l'ultima che ha scritto qualcosa.
+
+    Con piu' sessioni al lavoro insieme (in Orca e' la norma) "l'ultima"
+    cambia a ogni giro, e ogni cambio ridisegna la pagina: quella gia' in
+    mostra resta finche' non tace per un minuto e mezzo.
+    """
+    attivita: dict[str, float] = {}
+    for fonte in (stato, trans):
+        for sid, (m, _) in fonte.items():
+            attivita[sid] = max(m, attivita.get(sid, m))
+    if not attivita:
+        return None
+    if last in attivita and now - attivita[last] <= CLAUDE_STICKY_S:
+        return last
+    return max(attivita, key=attivita.get)
+
+
+@source("claude", empty=CLAUDE_EMPTY, every=5.0)
+def claude(ex: Executor, ctx: ProbeContext) -> dict | None:
+    """L'ultima sessione di Claude Code con cui si e' parlato, e l'utilizzo
+    del piano.
+
+    Tre fonti, in ordine di fiducia:
+
+    - la statusLine, che lascia un JSON per sessione (vedi README, "Il ponte
+      con Claude Code"): la piu' ricca, ma esiste solo nel terminale;
+    - il transcript, per le sessioni senza interfaccia (Orca) o quando la
+      statusLine di quella sessione e' rimasta indietro;
+    - l'endpoint dell'account per le due finestre del piano, che non
+      dipendono da nessuna sessione e quindi coprono anche l'app desktop.
+    """
+    dir_ = paths.claude_dir(ctx.root)
+    now = time.time()
+    _purge_old(dir_, now)
+
+    # Le chiavi sono i NOMI dei file: la statusLine li chiama col session_id,
+    # che e' anche il nome del transcript.
+    stato = _files_by_session([p for p in dir_.glob("*.json") if p.is_file()])
+    trans = _transcripts(paths.claude_projects_dir(ctx.root))
+    _learn_windows_from(stato, ctx.root)
+    sid = _pick_session(stato, trans, (ctx.last or {}).get("session"), now)
+
+    out = dict(CLAUDE_EMPTY)
+    if sid is not None:
+        m_stato, f_stato = stato.get(sid, (None, None))
+        m_trans, f_trans = trans.get(sid, (None, None))
+        campi = None
+        # La statusLine fa fede se non e' rimasta indietro rispetto al
+        # transcript: succede quando una sessione nata nel terminale viene
+        # ripresa altrove.
+        fresca = f_stato is not None and (
+            m_trans is None or m_stato >= m_trans - STATUS_LAG_S)
+        if fresca:
+            data = _read_status(f_stato)
+            if data is not None:
+                campi = _from_status(ex, data, ctx.root)
+        if campi is None and f_trans is not None:
+            campi = _from_transcript(sid, f_trans, ctx.root)
+        if campi is None and f_stato is not None and not fresca:
+            data = _read_status(f_stato)
+            if data is not None:
+                campi = _from_status(ex, data, ctx.root)
+        if campi is not None:
+            out.update(campi)
+            eta = now - max(m for m in (m_stato, m_trans) if m is not None)
+            processo = ex.run([PGREP, "-x", "claude"], timeout=2.0)
+            out["alive"] = bool(processo.ok and eta <= CLAUDE_STALE_S)
+
+    conto = account_usage(ex, now)
+    if conto:
+        out.update({k: v for k, v in conto.items() if v is not None})
+    return out
 
 
 # ----------------------------------------------- finestra in primo piano
